@@ -95,14 +95,16 @@ const EQUIP_TYPES = [
 // 作物类型：成熟天数越长，售价越高；seasons 为可种植季节（0春1夏2秋3冬）
 const CROPS = [
   { id: 'radish', name: '萝卜', days: 1, price: 15, color: '#ff9e6b', seasons: [0, 2] },
-  { id: 'potato', name: '土豆', days: 3, price: 50, color: '#c9a86a', seasons: [0, 2] },
+  { id: 'potato', name: '土豆', days: 3, price: 50, color: '#e8d0a0', seasons: [0, 2] },
   { id: 'strawberry', name: '草莓', days: 5, price: 90, color: '#ff5b6b', seasons: [1] },
   { id: 'watermelon', name: '西瓜', days: 3, price: 54, color: '#3aa655', seasons: [1] },
   { id: 'winterwheat', name: '冬小麦', days: 4, price: 60, color: '#e8d8a8', seasons: [3] },
   { id: 'snowberry', name: '雪莓', days: 2, price: 30, color: '#7ec8ff', seasons: [3] },
 ];
 const SEASONS = ['春', '夏', '秋', '冬'];
-function currentSeason() { return Math.floor((gameDay - 1) / 7) % 4; }
+function currentSeason() { return Math.floor((gameDay - 1) / 14) % 4; }
+// 本季剩余天数（用于播种前的成熟期预警）
+function daysLeftInSeason() { return 14 - ((gameDay - 1) % 14); }
 
 // 成就定义：累计型目标
 const ACHIEVEMENTS = [
@@ -167,14 +169,30 @@ let gamePaused = false;    // 暂停状态
 let openMenu = null;       // 打开的菜单：'shop' | 'smith' | 'crop' | null
 let menuIndex = 0;         // 主菜单选中项索引
 let musicMuted = true;     // 音乐默认静音（jingle 循环机械，用户按 M 再开）
+let pendingAct = null;     // 当前执行中的点击寻路动作：{kind,tx,ty,data,label}
+let actQueue = [];         // 动作队列（连点不丢：依次执行）
+let bossRef = null;        // 当前层 Boss 引用（顶部血条用）
+let confirmNewGame = false; // 新游戏二次确认弹窗
+let attackBuffer = 0;      // 攻击输入缓冲（冷却期间点击记录，冷却结束补发）
 let menuHover = -1;        // 菜单项 hover 索引（-1 = 无 hover）
 let mouseX = 0, mouseY = 0;   // 鼠标位置（canvas 坐标）
 let mouseDown = false;        // 鼠标是否按住（用于连续攻击）
 let introShown = false;    // 引导是否已显示
 let deathOverlay = 0;      // 死亡结算剩余帧
 let deathInfo = '';        // 死亡结算文本
+let daySummary = null;     // 日终结算（收获数量/金币）
 
-function toast(m) { toastMsg = m; toastT = 120; }
+// toast：最新消息立即显示（不再排队，避免念旧台词）
+let toastQueue = [];
+function toast(m) {
+  if (toastMsg === m && toastT > 0) return;   // 同一条不重复
+  toastMsg = m;
+  toastT = 110;
+  toastQueue = [];   // 丢弃旧排队，永远显示最新
+}
+function updateToast() {
+  if (toastT > 0) toastT--;
+}
 
 function floatText(x, y, text, color = '#fff') {
   particles.push({ x, y, vy: -1, life: 50, maxLife: 50, text, color });
@@ -255,9 +273,11 @@ function saveGame() {
   const s = {
     gold: player.gold, atk: player.atk, maxHp: player.maxHp, energy: player.energy,
     potions: player.potions, seeds: player.seeds, food: player.food, cropType: player.cropType,
-    day: gameDay, time: gameTime, farmTiles: farmTiles, lastDepth: player.lastDepth, sprinkler: player.sprinkler, copperHoe: player.copperHoe,
+    day: gameDay, time: gameTime, hp: player.hp, farmTiles: farmTiles, lastDepth: player.lastDepth, sprinkler: player.sprinkler, copperHoe: player.copperHoe,
     kills: player.kills, cropsGrown: player.cropsGrown, quest: player.quest,
     collected: player.collected, achievements: player.achievements, chickens: player.chickens, meals: player.meals,
+    smithN: player.smithN || 0,
+    equips: player.equips, equipN: player.equipN,
   };
   try { localStorage.setItem('townMine_save', JSON.stringify(s)); } catch (e) {}
 }
@@ -267,6 +287,7 @@ function loadGame() {
     if (s) {
       player.gold = s.gold ?? 0; player.atk = s.atk ?? 14; player.maxHp = s.maxHp ?? 100;
       player.energy = s.energy ?? 100;
+      player.hp = Math.max(1, Math.min(player.maxHp, s.hp ?? player.maxHp));   // 钳制：不允许负血/超上限
       player.potions = s.potions ?? 0; player.seeds = s.seeds ?? 3; player.food = s.food ?? 0;
       player.cropType = s.cropType ?? 0;
       gameDay = s.day ?? 1;
@@ -282,6 +303,9 @@ function loadGame() {
       player.achievements = s.achievements ?? [];
       player.chickens = s.chickens ?? 0;
       player.meals = s.meals ?? 0;
+      player.smithN = s.smithN ?? 0;
+      if (s.equips) player.equips = s.equips;
+      if (s.equipN) player.equipN = s.equipN;
     }
   } catch (e) {}
 }
@@ -289,12 +313,12 @@ function loadGame() {
 // 重置为新游戏（清存档 + 重置所有状态）
 function resetGame() {
   try { localStorage.removeItem('townMine_save'); } catch (e) {}
-  player.gold = 0; player.atk = 14; player.maxHp = 100; player.hp = 100;
-  player.energy = 100; player.potions = 0; player.seeds = 3; player.food = 0;
+  player.gold = 20; player.atk = 14; player.maxHp = 100; player.hp = 100;
+  player.energy = 100; player.potions = 1; player.seeds = 3; player.food = 2;
   player.cropType = 0; player.equips = { atk: 0, speed: 0, lifesteal: 0 };
   player.equipN = { sword: 0, boots: 0, charm: 0 };
   player.lastDepth = 1; player.sprinkler = false; player.copperHoe = false;
-  gameDay = 1; gameTime = 360; depth = 1;
+  gameDay = 1; gameTime = 13 * 60; depth = 1;   // 新游戏从 13:00 开始（不用干等太久就能睡觉）
   farmTiles = [];
   lastSleptDay = 0;
 }
@@ -445,12 +469,20 @@ function genTown(respawn = false) {
     player.x = 3 * TILE + (TILE - player.size) / 2;   // 左下空地，避开所有建筑和农田
     player.y = 8 * TILE + (TILE - player.size) / 2;
   }
-  player.hp = player.maxHp;
+  // 注意：不在这里回满血（否则读档/F5 会覆盖存档血量）
   player.attackT = 0; player.attackCd = 0; player.invuln = 0;
 }
 
 function updateTown(dt) {
-  movePlayer(dt);
+  // 有"点击寻路"目标时优先自动移动（玩家按 WASD 会取消）
+  if (pendingAct) {
+    const wasd = keys['w'] || keys['a'] || keys['s'] || keys['d'] ||
+                 keys['arrowup'] || keys['arrowdown'] || keys['arrowleft'] || keys['arrowright'];
+    if (wasd) pendingAct = null;   // 手动操作取消自动寻路
+    else updateWalkToTarget(dt);
+  } else {
+    movePlayer(dt);
+  }
   gameTime += dt * 4;                    // 1 现实秒 = 4 游戏分钟（白天约3现实分钟，兼顾经营+下矿）
   if (gameTime >= 24 * 60) sleep();     // 深夜强制睡觉
 
@@ -462,12 +494,24 @@ function updateTown(dt) {
     eHoldCd = 12;
   }
 
+  // 矿洞入口自动触发：仅在"手动移动"或"点击目标就是入口"时生效
+  // 避免点击寻路路过入口时被吞进矿洞
   const ec = entrance.c * TILE, er = entrance.r * TILE;
-  if (aabb(player, { x: ec + (TILE - 40) / 2, y: er + (TILE - 40) / 2, size: 40 })) {
-    scene = 'dungeon';
-    depth = Math.max(1, player.lastDepth);   // 从上次深度继续（电梯保存点）
-    genFloor();
+  const passingBy = pendingAct && pendingAct.kind !== 'entrance';
+  if (!passingBy && aabb(player, { x: ec + (TILE - 40) / 2, y: er + (TILE - 40) / 2, size: 40 })) {
+    enterDungeon();
   }
+}
+
+// 进入矿洞（统一入口，清理寻路状态）
+function enterDungeon() {
+  pendingAct = null;
+  toastT = 0;
+  scene = 'dungeon';
+  depth = Math.max(1, player.lastDepth);
+  const hpBefore = player.hp;
+  genFloor();
+  player.hp = hpBefore;   // 进洞不回血（避免白嫖）
 }
 
 function interactTown(mode = 'all') {
@@ -501,9 +545,11 @@ function interactTown(mode = 'all') {
       else if (t.state === 3) {
         const crop = CROPS[t.cropType];
         t.state = 0; t.watered = false;
-        player.gold += crop.price; player.food++; player.seeds += 2;
+        player.gold += crop.price; player.food++; if (Math.random() < 0.35) player.seeds++;
+        player.cropsGrown++;   // 计入任务/成就（与鼠标、G键一致）
+        checkAchievements();
         saveGame(); playSound('pickup');
-        toast(`收获 ${crop.name} +${crop.price}金币 +2种子 +食物`);
+        toast(`收获 ${crop.name} +${crop.price}金币 +食物`);
       }
       return;
     }
@@ -557,25 +603,43 @@ function buyCopperHoe() {
   } else { playSound('error'); toast('请站在商店旁按 H 买铜锄头'); }
 }
 
-// 出货箱：按 G 一键收获所有成熟作物
+// 一键收获：必须站在农田附近，且每株消耗 1 体力
 function harvestAll() {
   const farm = townBuildings.find(b => b.type === 'farm');
   if (!farm) return;
+  // 距离检查：必须在农田 1.5 格内
+  const pcx = player.x + player.size / 2, pcy = player.y + player.size / 2;
+  const fx0 = farm.c * TILE, fy0 = farm.r * TILE;
+  const fx1 = (farm.c + farm.w) * TILE, fy1 = (farm.r + farm.h) * TILE;
+  const dx = Math.max(fx0 - pcx, 0, pcx - fx1);
+  const dy = Math.max(fy0 - pcy, 0, pcy - fy1);
+  if (Math.hypot(dx, dy) > TILE * 1.5) {
+    playSound('error'); toast('走近农田（或点农田）再收获'); return;
+  }
   let count = 0, gold = 0;
   for (const row of farmTiles) for (const t of row) {
     if (t.state === 3) {
       const crop = CROPS[t.cropType];
-      gold += crop.price; player.food++; player.seeds += 2;
+      gold += crop.price; player.food++; if (Math.random() < 0.35) player.seeds++;
       t.state = 0; t.watered = false;
       count++;
     }
   }
   if (count === 0) { playSound('error'); toast('没有成熟作物可收获'); return; }
+  // 体力成本：每株 1 点（体力不足只能收部分）
+  const maxByEnergy = Math.min(count, player.energy);
+  if (maxByEnergy <= 0) { playSound('error'); toast('体力不足，无法收获'); return; }
+  player.energy = Math.max(0, player.energy - maxByEnergy);
+  if (maxByEnergy < count) toast(`体力只够收 ${maxByEnergy} 株`);
   player.gold += gold;
+  player.cropsGrown += count;   // 计入任务/成就（与逐格收获一致）
+  checkAchievements();
   saveGame();
   playSound('coin');
   floatText(player.x + player.size / 2, player.y - 10, `+${gold}金币`, '#ffd75e');
-  toast(`出货箱收获 ${count} 株作物 +${gold}金币 +${count}食物 +${count * 2}种子`);
+  toast(`一键收获 ${count} 株作物 +${gold}金币 +${count}食物`);
+  // 日终结算数据（供后续结算面板使用）
+  daySummary = { crops: count, gold };
 }
 
 function sleep() {
@@ -607,7 +671,7 @@ function sleep() {
   const newSeason = currentSeason();
   if (newSeason !== prevSeason) {
     for (const row of farmTiles) for (const t of row) {
-      if (t.state >= 1 && !CROPS[t.cropType].seasons.includes(newSeason)) {
+      if (t.state >= 1 && t.state !== 3 && !CROPS[t.cropType].seasons.includes(newSeason)) {
         t.state = 0; t.watered = false;
       }
     }
@@ -618,13 +682,15 @@ function sleep() {
 
 function returnToTown() {
   scene = 'town';
+  toastT = 0;
+  pendingAct = null;   // 清空寻路，避免被残留路径带回矿洞
   player.x = entrance.c * TILE + (TILE - player.size) / 2;
   player.y = (entrance.r + 1) * TILE + (TILE - player.size) / 2;
-  player.equips = { atk: 0, speed: 0, lifesteal: 0 };   // 撤退丢装备（避免规避死亡惩罚）
-  player.equipN = { sword: 0, boots: 0, charm: 0 };
-  player.lastDepth = Math.max(1, depth);   // 保存电梯深度
+  // 主动撤退保留装备（死亡才惩罚），并回复 25% 血（见好就收的奖励）
+  player.lastDepth = Math.max(1, depth);
   saveGame();
-  toast(`已返回小镇（装备已卸下，下次从第 ${player.lastDepth} 层继续）`);
+  const hadEq = player.equipN.sword + player.equipN.boots + player.equipN.charm > 0;
+  toast(`已返回小镇${hadEq ? '（装备保留' + '·回血25%）' : '（回血25%）'}，下次从第 ${player.lastDepth} 层继续`);
 }
 
 function timeStr() {
@@ -634,7 +700,9 @@ function timeStr() {
 }
 
 function renderTown() {
-  ctx.fillStyle = '#000';
+  // 底色用深森林绿（不再纯黑，避免树 tile 透明处露黑底）
+  const BG = ['#6fae55', '#43752e', '#ac8940', '#d6dce6'];   // 春夏秋冬深一档
+  ctx.fillStyle = BG[currentSeason()];
   ctx.fillRect(0, 0, W, H);
   const farm = townBuildings.find(b => b.type === 'farm');
 
@@ -646,18 +714,17 @@ function renderTown() {
       if (townGrid[r][c].gid === TOWN.GRASS) {
         ctx.fillStyle = grassColor;
         ctx.fillRect(c * TILE, r * TILE, TILE, TILE);
-        // 轻微噪点纹理
-        ctx.fillStyle = 'rgba(0,0,0,0.05)';
-        ctx.fillRect(c * TILE + 8, r * TILE + 12, 3, 3);
-        ctx.fillRect(c * TILE + 30, r * TILE + 28, 3, 3);
+        // 噪点纹理（按格子位置随机，避免整片一模一样）
+        const seed = (c * 73 + r * 131) % 97;
+        ctx.fillStyle = 'rgba(0,0,0,0.055)';
+        ctx.fillRect(c * TILE + (seed % 30), r * TILE + (seed % 24), 3, 3);
+        ctx.fillRect(c * TILE + ((seed * 7) % 36), r * TILE + ((seed * 11) % 30), 2, 2);
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        ctx.fillRect(c * TILE + ((seed * 3) % 34), r * TILE + ((seed * 5) % 26), 2, 2);
       } else if (townGrid[r][c].gid === 'pond') {
-        // 池塘水体
+        // 池塘：整块通铺的深水色（渐变由下方的整体渐变叠加完成，避免逐格接缝）
         ctx.fillStyle = '#4a8fc8';
         ctx.fillRect(c * TILE, r * TILE, TILE, TILE);
-        ctx.fillStyle = 'rgba(255,255,255,0.25)';
-        ctx.fillRect(c * TILE + 6, r * TILE + 8, 6, 3);
-        ctx.fillRect(c * TILE + 24, r * TILE + 20, 8, 3);
-        ctx.fillRect(c * TILE + 14, r * TILE + 34, 6, 3);
       } else {
         drawTile(townGrid[r][c].gid, c * TILE, r * TILE);
         // 冬天：树/边框叠雪
@@ -667,6 +734,58 @@ function renderTown() {
         }
       }
     }
+
+  // 1.5 池塘：整体跨格渐变 + 波纹 + 岸线（不再逐格接缝）
+  {
+    const pond = { c: 15, r: 6, w: 3, h: 2 };
+    const px0 = pond.c * TILE, py0 = pond.r * TILE;
+    const pw = pond.w * TILE, ph = pond.h * TILE;
+    // 1) 湿土/浅滩过渡圈（打破直角，让水边有参差）
+    ctx.fillStyle = '#9c8055';
+    const sand = [];
+    for (let i = 0; i < 26; i++) {
+      const side = i % 4;
+      let sx, sy;
+      if (side === 0) { sx = px0 + ((i * 31) % pw); sy = py0 - 4; }
+      else if (side === 1) { sx = px0 + ((i * 43) % pw); sy = py0 + ph - 2; }
+      else if (side === 2) { sx = px0 - 4; sy = py0 + ((i * 37) % ph); }
+      else { sx = px0 + pw - 2; sy = py0 + ((i * 29) % ph); }
+      const w = 6 + (i % 3) * 5;
+      sand.push([sx, sy, w]);
+    }
+    for (const [sx, sy, w] of sand) ctx.fillRect(sx, sy, w, 6);
+    // 浅滩亮边（湿沙靠水一侧更亮）
+    ctx.fillStyle = '#c2a878';
+    for (const [sx, sy, w] of sand) ctx.fillRect(sx + 1, sy + 1, w - 2, 3);
+    // 2) 水体：跨格渐变
+    const g = ctx.createLinearGradient(0, py0, 0, py0 + ph);
+    g.addColorStop(0, '#2f6b9e');
+    g.addColorStop(0.45, '#4a8fc8');
+    g.addColorStop(1, '#2a6294');
+    ctx.fillStyle = g;
+    ctx.fillRect(px0 + 3, py0 + 3, pw - 6, ph - 6);
+    // 3) 浅水边：只在上下内侧画几段浅色（不做整圈描边）
+    ctx.fillStyle = 'rgba(140,200,230,0.4)';
+    for (let i = 0; i < 6; i++) ctx.fillRect(px0 + 8 + i * 22, py0 + 5, 12, 2);
+    // 4) 波纹（按位置确定）
+    for (let i = 0; i < 14; i++) {
+      const wx = px0 + 10 + ((i * 37) % (pw - 30));
+      const wy = py0 + 9 + ((i * 53) % (ph - 20));
+      ctx.fillStyle = i % 3 === 0 ? 'rgba(255,255,255,0.30)' : 'rgba(255,255,255,0.16)';
+      ctx.fillRect(wx, wy, 8 + (i % 3) * 3, 2);
+    }
+    // 5) 岸边草丛/石头（遮挡直角）
+    for (const [sx, sy, w] of sand) {
+      if (w > 9) {
+        ctx.fillStyle = '#3f7a35';
+        ctx.fillRect(sx + 2, sy - 2, 4, 6);
+        ctx.fillRect(sx + 7, sy - 1, 3, 5);
+      }
+    }
+    ctx.fillStyle = '#8a8a92';
+    ctx.fillRect(px0 + pw - 26, py0 + 6, 8, 6);
+    ctx.fillRect(px0 + 8, py0 + ph - 12, 7, 5);
+  }
 
   // 2. 建筑（整体绘制成一栋完整房子，不再平铺重复 tile）
   const BUILDING_STYLE = {
@@ -763,64 +882,152 @@ function renderTown() {
     ctx.textAlign = 'left';
   }
 
-  // 3. 农田（代码绘制：深棕土 + 四态 荒/锄好/苗/熟）
+  // 3. 农田（整块土地 + 连续垄线，不再是逐格栅栏）
   if (farm) {
+    const fx = farm.c * TILE, fy0 = farm.r * TILE;
+    const fw = farm.w * TILE, fh = farm.h * TILE;
+    // 整块底土
+    ctx.fillStyle = '#5a4028';
+    ctx.fillRect(fx, fy0, fw, fh);
+    // 格子铺土色（不描边）
+    for (let r = 0; r < farm.h; r++) {
+      for (let c = 0; c < farm.w; c++) {
+        const t = farmTiles[r][c];
+        const x = (farm.c + c) * TILE, y = (farm.r + r) * TILE;
+        if (t.state === 0) continue;   // 荒地露出底土
+        ctx.fillStyle = t.watered ? '#3d2a1a' : '#4a3220';
+        ctx.fillRect(x, y, TILE, TILE);
+      }
+    }
+    // 随机土壤颗粒（整块田连续，按格随机）
+    for (let r = 0; r < farm.h; r++) {
+      for (let c = 0; c < farm.w; c++) {
+        const t = farmTiles[r][c];
+        const x = (farm.c + c) * TILE, y = (farm.r + r) * TILE;
+        if (t.state === 0) continue;
+        const seed = (r * 37 + c * 61);
+        ctx.fillStyle = 'rgba(0,0,0,0.16)';
+        for (let g = 0; g < 5; g++) {
+          ctx.fillRect(x + 4 + ((seed + g * 23) % (TILE - 10)), y + 4 + ((seed + g * 31) % (TILE - 10)), 2, 2);
+        }
+        ctx.fillStyle = 'rgba(255,255,255,0.05)';
+        ctx.fillRect(x + ((seed * 3) % 40), y + ((seed * 7) % 40), 3, 2);
+      }
+    }
+    // 连续垄线（跨格贯通，不再逐格描边）
+    ctx.strokeStyle = 'rgba(0,0,0,0.28)';
+    ctx.lineWidth = 2;
+    for (let r = 0; r < farm.h; r++) {
+      for (let i = 1; i < 3; i++) {
+        const ly = fy0 + r * TILE + i * TILE / 3;
+        ctx.beginPath(); ctx.moveTo(fx, ly); ctx.lineTo(fx + fw, ly); ctx.stroke();
+      }
+    }
+    // 外框（只描一次整体边界）
+    ctx.strokeStyle = 'rgba(50,32,16,0.85)';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(fx + 2, fy0 + 2, fw - 4, fh - 4);
+
+    // 作物
     for (let r = 0; r < farm.h; r++) {
       for (let c = 0; c < farm.w; c++) {
         const t = farmTiles[r][c];
         const x = (farm.c + c) * TILE, y = (farm.r + r) * TILE;
         const crop = CROPS[t.cropType];
-        // 土壤底：荒=浅棕+杂草，锄好=深棕，湿润=更深
-        ctx.fillStyle = t.state === 0 ? '#8a6a48' : (t.watered ? '#3d2a1a' : '#4a3220');
-        ctx.fillRect(x, y, TILE, TILE);
-        // 田埂边框（深色描边，明显）
-        ctx.strokeStyle = 'rgba(0,0,0,0.55)';
-        ctx.lineWidth = 3;
-        ctx.strokeRect(x + 1.5, y + 1.5, TILE - 3, TILE - 3);
-        // 土壤颗粒纹理（更大更明显）
-        ctx.fillStyle = 'rgba(0,0,0,0.18)';
-        for (let g = 0; g < 6; g++) {
-          const gx = x + 5 + ((g * 17) % (TILE - 14));
-          const gy = y + 5 + ((g * 11) % (TILE - 14));
-          ctx.fillRect(gx, gy, 3, 3);
-        }
-        // 垄线（所有状态都有，荒地更浅）
-        const lineAlpha = t.state >= 1 ? 0.45 : 0.2;
-        ctx.strokeStyle = `rgba(0,0,0,${lineAlpha})`;
-        ctx.lineWidth = 2;
-        for (let i = 1; i < 4; i++) {
-          ctx.beginPath(); ctx.moveTo(x, y + i * TILE / 4); ctx.lineTo(x + TILE, y + i * TILE / 4); ctx.stroke();
-        }
-        // 作物（偏移到格子上半部，避免被玩家遮挡）
         const cy = y + TILE * 0.35;
         if (t.state === 2) {
-          // 幼苗：按生长进度渐进变大，冬季作物苗带浅蓝
           const progress = Math.min(1, t.days / crop.days);
-          const h = 6 + Math.round(progress * 10);   // 6~16，越长越高
-          const w = 3 + Math.round(progress * 3);    // 3~6，越长越宽
+          const h = 6 + Math.round(progress * 10);
+          const w = 3 + Math.round(progress * 3);
           const isWinter = crop.id === 'winterwheat' || crop.id === 'snowberry';
           ctx.fillStyle = isWinter ? '#a8c8e8' : '#4caf50';
-          ctx.fillRect(x + TILE / 2 - w - 1, cy + 4, w, h);   // 左叶
-          ctx.fillRect(x + TILE / 2 + 1, cy + 4, w, h);       // 右叶
-          ctx.fillRect(x + TILE / 2 - 1, cy - 2, 2, h + 4);   // 茎
+          ctx.fillRect(x + TILE / 2 - w - 1, cy + 4, w, h);
+          ctx.fillRect(x + TILE / 2 + 1, cy + 4, w, h);
+          ctx.fillStyle = isWinter ? '#88a8c8' : '#2e7d32';
+          ctx.fillRect(x + TILE / 2 - 1, cy - 2, 2, h + 4);
         } else if (t.state === 3) {
-          // 成熟：大果实 + 茎叶 + 高光
           const fy = y + TILE * 0.4;
-          ctx.fillStyle = '#4caf50';
-          ctx.fillRect(x + TILE / 2 - 1, fy - 8, 2, 6);       // 茎
+          // 叶子
+          ctx.fillStyle = '#3f9e43';
+          ctx.beginPath(); ctx.ellipse(x + TILE / 2 - 8, fy + 2, 9, 5, -0.4, 0, Math.PI * 2); ctx.fill();
+          ctx.beginPath(); ctx.ellipse(x + TILE / 2 + 8, fy + 2, 9, 5, 0.4, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = '#2e7d32';
+          ctx.fillRect(x + TILE / 2 - 1, fy - 10, 2, 8);
+          // 果实（深色描边 + 主体 + 高光）
+          ctx.fillStyle = 'rgba(0,0,0,0.4)';
+          ctx.beginPath(); ctx.arc(x + TILE / 2, fy, 15.5, 0, Math.PI * 2); ctx.fill();
           ctx.fillStyle = crop.color;
-          ctx.beginPath();
-          ctx.arc(x + TILE / 2, fy, 14, 0, Math.PI * 2);      // 大果实
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(0,0,0,0.35)';
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-          ctx.fillStyle = 'rgba(255,255,255,0.5)';
-          ctx.beginPath();
-          ctx.arc(x + TILE / 2 - 4, fy - 4, 3.5, 0, Math.PI * 2);   // 高光
-          ctx.fill();
+          ctx.beginPath(); ctx.arc(x + TILE / 2, fy, 13.5, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = 'rgba(0,0,0,0.22)';
+          ctx.beginPath(); ctx.arc(x + TILE / 2 + 3, fy + 3, 9, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = 'rgba(255,255,255,0.6)';
+          ctx.beginPath(); ctx.arc(x + TILE / 2 - 4, fy - 4, 3.5, 0, Math.PI * 2); ctx.fill();
         }
       }
+    }
+
+    // 洒水器：田块对角两个（购买后可见，放在田埂外不压作物）
+    if (player.sprinkler) {
+      const spots = [
+        [farm.c * TILE - 24, farm.r * TILE - 24],
+        [(farm.c + farm.w) * TILE + 4, (farm.r + farm.h) * TILE + 4],
+      ];
+      for (const [sx, sy] of spots) {
+        // 土色阴影
+        ctx.fillStyle = 'rgba(40,26,12,0.4)';
+        ctx.fillRect(sx + 2, sy + 2, 20, 20);
+        // 底座（深色金属）
+        ctx.fillStyle = '#5a6068';
+        ctx.fillRect(sx, sy, 20, 20);
+        ctx.fillStyle = '#7d858f';
+        ctx.fillRect(sx + 2, sy + 2, 16, 5);
+        // 中央喷柱
+        ctx.fillStyle = '#363c43';
+        ctx.fillRect(sx + 8, sy + 5, 4, 10);
+        // 左右喷嘴（伸出底座）
+        ctx.fillStyle = '#9aa3ad';
+        ctx.fillRect(sx - 3, sy + 10, 5, 3);
+        ctx.fillRect(sx + 18, sy + 10, 5, 3);
+        // 水弧（高对比亮蓝）
+        ctx.fillStyle = '#8fdcf5';
+        ctx.fillRect(sx - 4, sy + 6, 3, 3);
+        ctx.fillRect(sx + 21, sy + 6, 3, 3);
+        ctx.fillRect(sx + 9, sy + 1, 2, 3);
+        ctx.fillStyle = 'rgba(210,245,255,0.85)';
+        ctx.fillRect(sx - 1, sy + 8, 2, 2);
+        ctx.fillRect(sx + 19, sy + 8, 2, 2);
+      }
+    }
+  }
+
+  // 3.5 鸡舍 + 鸡（购买后出现在农田右侧空地）
+  if (player.chickens > 0 && farm) {
+    const coopX = (farm.c + farm.w) * TILE + TILE * 0.4;
+    const coopY = (farm.r + farm.h - 1) * TILE;
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.fillRect(coopX + 3, coopY + 3, 52, 40);
+    ctx.fillStyle = '#8a5a30';
+    ctx.fillRect(coopX, coopY, 52, 40);
+    ctx.fillStyle = '#a0522d';
+    ctx.beginPath();
+    ctx.moveTo(coopX - 4, coopY);
+    ctx.lineTo(coopX + 26, coopY - 18);
+    ctx.lineTo(coopX + 56, coopY);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#5a3a20';
+    ctx.fillRect(coopX + 18, coopY + 18, 16, 22);
+    const n = Math.min(5, player.chickens);
+    for (let i = 0; i < n; i++) {
+      const gx = coopX + 4 + (i % 3) * 16;
+      const gy = coopY + 44 + Math.floor(i / 3) * 12;
+      ctx.fillStyle = '#fff8e8';
+      ctx.beginPath(); ctx.arc(gx + 5, gy + 5, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#e8a33a';
+      ctx.fillRect(gx + 9, gy + 3, 3, 2);
+      ctx.fillStyle = '#d63a3a';
+      ctx.fillRect(gx + 4, gy - 1, 3, 3);
+      ctx.fillStyle = '#333';
+      ctx.fillRect(gx + 7, gy + 3, 1, 1);
     }
   }
 
@@ -837,7 +1044,8 @@ function renderTown() {
 
   // 5. 建筑名称标注（所有建筑标签统一放建筑上方，不叠在建筑上）
   for (const b of townBuildings) {
-    const label = b.type === 'smith' ? '铁匠铺' : b.type === 'shop' ? '商店' : b.type === 'house' ? '住宅' : '农田';
+    if (b.type === 'shop') continue;   // 商店有墙面招牌，不再重复屋顶标签
+    const label = b.type === 'smith' ? '铁匠铺' : b.type === 'house' ? '住宅' : '农田';
     const cx = (b.c + b.w / 2) * TILE;
     const cy = b.r * TILE - 8;   // 建筑顶部上方
     ctx.font = 'bold 14px system-ui, sans-serif';
@@ -890,16 +1098,38 @@ function applyDayNightTint() {
   const h = gameTime / 60;
   let fill = null;
   if (h >= 20 || h < 5) {
-    // 夜晚：深蓝，越深夜越暗（明显可见）
-    const a = h >= 20 ? Math.min(0.65, 0.25 + (h - 20) / 4 * 0.4) : Math.min(0.65, 0.25 + (5 - h) / 5 * 0.4);
-    fill = `rgba(10, 18, 55, ${a})`;
+    // 夜晚：更暗的深蓝紫（22点后接近全暗）
+    const a = h >= 20 ? Math.min(0.82, 0.45 + (h - 20) / 3 * 0.37) : Math.min(0.82, 0.45 + (5 - h) / 5 * 0.37);
+    fill = `rgba(8, 12, 42, ${a})`;
   } else if (h >= 18) {
-    // 黄昏：暖橙，明显（18点起 0.22）
-    fill = `rgba(255, 140, 30, ${0.22 + (h - 18) / 2 * 0.18})`;
+    // 黄昏：暖橙→深紫红过渡
+    const t = (h - 18) / 2;
+    fill = `rgba(${Math.round(255 - t * 90)}, ${Math.round(140 - t * 60)}, ${Math.round(30 + t * 70)}, ${0.24 + t * 0.20})`;
   }
   if (fill) {
     ctx.fillStyle = fill;
     ctx.fillRect(0, 0, W, H);
+  }
+  // 夜晚：建筑窗户/熔炉暖光（在暗色之上叠加）
+  if (h >= 19 || h < 5) {
+    if (scene === 'town') {
+      for (const b of townBuildings) {
+        if (b.type === 'farm') continue;
+        const bx = (b.c + b.w / 2) * TILE, by = (b.r + b.h * 0.72) * TILE;
+        const rg = ctx.createRadialGradient(bx, by, 2, bx, by, 42);
+        rg.addColorStop(0, 'rgba(255,214,120,0.42)');
+        rg.addColorStop(1, 'rgba(255,214,120,0)');
+        ctx.fillStyle = rg;
+        ctx.fillRect(bx - 42, by - 42, 84, 84);
+      }
+      // 玩家周围一圈微光，避免全黑看不清
+      const pcx = player.x + player.size / 2, pcy = player.y + player.size / 2;
+      const pg = ctx.createRadialGradient(pcx, pcy, 8, pcx, pcy, 90);
+      pg.addColorStop(0, 'rgba(180,200,255,0.16)');
+      pg.addColorStop(1, 'rgba(180,200,255,0)');
+      ctx.fillStyle = pg;
+      ctx.fillRect(pcx - 90, pcy - 90, 180, 180);
+    }
   }
 }
 
@@ -950,8 +1180,8 @@ function genFloor() {
   const start = center(rooms[0]);
   player.x = start.c * TILE + (TILE - player.size) / 2;
   player.y = start.r * TILE + (TILE - player.size) / 2;
-  player.hp = player.maxHp;
-  player.fx = 0; player.fy = 1;
+  // 换层只回 25% 血（不再满血重置，让药品/走位有意义）
+  player.hp = Math.min(player.maxHp, player.hp + Math.round(player.maxHp * 0.25));
   player.attackT = 0; player.attackCd = 0; player.invuln = 0;
 
   enemies = [];
@@ -979,8 +1209,8 @@ function genFloor() {
     const spot = findFreeSpot(rm);
     if (!spot) continue;
     const t = pool[Math.floor(Math.random() * pool.length)];
-    const hpScale = 1 + depth * 0.2 + depth * depth * 0.04;   // 非线性血量（跟上金币平方收益）
-    const atkScale = 1 + depth * 0.22;  // 攻击成长更慢（避免玩家被秒）
+    const hpScale = 1 + depth * 0.3;    // 近线性血量（避免深层变"血海绵"）
+    const atkScale = 1 + depth * 0.16;  // 攻击成长更慢（避免玩家被秒）
     enemies.push({
       x: spot.c * TILE + (TILE - 30) / 2, y: spot.r * TILE + (TILE - 30) / 2, size: 30,
       gid: t.gid,
@@ -991,21 +1221,25 @@ function genFloor() {
     enemies[enemies.length - 1].maxHp = enemies[enemies.length - 1].hp;
   }
 
-  // Boss：每 10 层一个（大血量、大攻击、体型大、必掉装备）
+  // Boss：每 10 层一个（保底生成，血量高、攻击受玩家生存上限约束）
   if (depth % 10 === 0) {
     const rm = rooms[rooms.length - 1];
-    const spot = findFreeSpot(rm);
-    if (spot) {
-      enemies.push({
-        x: spot.c * TILE + (TILE - 48) / 2, y: spot.r * TILE + (TILE - 48) / 2, size: 48,
-        gid: 110, boss: true,   // 木乃伊作为 Boss
-        speed: 0.6,
-        hp: Math.round((30 + depth * 10) * (1 + depth * 0.3)), maxHp: 0,
-        atk: Math.round((15 + depth * 3) * (1 + depth * 0.15)), hitCd: 0, hurtT: 0,
-      });
-      enemies[enemies.length - 1].maxHp = enemies[enemies.length - 1].hp;
-      toast(`⚠️ 第 ${depth} 层 Boss 出现了！`);
-    }
+    // 保底：findFreeSpot 失败时直接用房间中心
+    const spot = findFreeSpot(rm) || { c: rm.x + (rm.w >> 1), r: rm.y + (rm.h >> 1) };
+    // 攻击上限：不再卡死为玩家55%血，改为随深度成长（有威胁但可躲）
+    const atk = Math.round(8 + depth * 2.2);
+    enemies.push({
+      x: spot.c * TILE + (TILE - 48) / 2, y: spot.r * TILE + (TILE - 48) / 2, size: 48,
+      gid: 110, boss: true,   // 木乃伊作为 Boss
+      speed: 3.2,   // 比玩家基础速度 3 更快，无法风筝
+      hp: Math.round((60 + depth * 11) * 3), maxHp: 0,   // 约为同层杂兵 3 倍血
+      atk, hitCd: 0, hurtT: 0,
+    });
+    enemies[enemies.length - 1].maxHp = enemies[enemies.length - 1].hp;
+    bossRef = enemies[enemies.length - 1];
+    toast(`⚠️ 第 ${depth} 层 Boss 出现了！`);
+  } else {
+    bossRef = null;
   }
 
   // 箱子/药水：分散到各房间，不重叠
@@ -1025,8 +1259,53 @@ function genFloor() {
   stairs = { x: stairSpot.c * TILE + (TILE - 30) / 2, y: stairSpot.r * TILE + (TILE - 30) / 2, size: 30 };
 }
 
+// 实体分离器：只处理「敌人 vs 玩家」——敌人之间允许重叠（用户要求）
+function separateEntities() {
+  const alive = enemies.filter(e => e.hp > 0);
+
+  // 敌人 vs 玩家：敌人不能压在玩家身上，推出去（优先远离玩家方向，被墙挡则尝试其他方向）
+  for (const e of alive) {
+    const ox = Math.min(e.x + e.size, player.x + player.size) - Math.max(e.x, player.x);
+    const oy = Math.min(e.y + e.size, player.y + player.size) - Math.max(e.y, player.y);
+    if (ox <= 0 || oy <= 0) continue;   // 不重叠
+    const ecx = e.x + e.size / 2, ecy = e.y + e.size / 2;
+    const pcx = player.x + player.size / 2, pcy = player.y + player.size / 2;
+    const dx = ecx - pcx, dy = ecy - pcy;
+    const dist = Math.hypot(dx, dy) || 1;
+    const need = Math.max(ox, oy) + 2;
+    // 候选方向：远离玩家 → 四个正交方向
+    const cands = [
+      [dx / dist * need, dy / dist * need],
+      [need, 0], [-need, 0], [0, need], [0, -need],
+    ];
+    let done = false;
+    for (const [ex, ey] of cands) {
+      const nx = e.x + ex, ny = e.y + ey;
+      if (!canStand(nx, e.y, e.size) || !canStand(e.x, ny, e.size)) continue;
+      // 确认推出去后不再与玩家重叠
+      const nox = Math.min(nx + e.size, player.x + player.size) - Math.max(nx, player.x);
+      const noy = Math.min(ny + e.size, player.y + player.size) - Math.max(ny, player.y);
+      if (nox > 0 && noy > 0) continue;
+      e.x = nx; e.y = ny; done = true; break;
+    }
+    // 完全被墙困住时的兜底：直接贴到玩家外面（忽略墙）
+    if (!done) {
+      e.x = e.x + (dx / dist) * need;
+      e.y = e.y + (dy / dist) * need;
+    }
+  }
+}
+
 function updateDungeon(dt) {
-  movePlayer(dt);
+  // 点击寻路（矿洞内也可点击移动/接近敌人）
+  if (pendingAct) {
+    const wasd = keys['w'] || keys['a'] || keys['s'] || keys['d'] ||
+                 keys['arrowup'] || keys['arrowdown'] || keys['arrowleft'] || keys['arrowright'];
+    if (wasd) pendingAct = null;
+    else updateWalkToTarget(dt);
+  } else {
+    movePlayer(dt);
+  }
   gameTime += dt * 4;                    // 矿洞也走时间（同样加速）
   if (gameTime >= 24 * 60) {             // 矿洞内越过午夜 → 强制入睡
     const r = sleep();
@@ -1037,10 +1316,14 @@ function updateDungeon(dt) {
 
   if (player.attackCd > 0) player.attackCd--;
   if (player.attackT > 0) player.attackT--;
-  if (keys[' '] && player.attackCd <= 0 && player.energy > 0) {
-    player.attackCd = 20;
+  // 攻击输入缓冲：冷却结束后必定补发被吞掉的点击
+  if (attackBuffer > 0 && player.attackCd <= 0 && player.energy > 0) {
+    attackBuffer = 0;
+    attackToward(mouseX, mouseY);
+  } 
+  if (keys[' '] && player.attackCd <= 0) {
+    player.attackCd = 12;
     player.attackT = 10;
-    player.energy = Math.max(0, player.energy - 1);
     const cx = player.x + player.size / 2;
     const cy = player.y + player.size / 2;
     const ax = cx + player.fx * (player.size / 2 + 24);
@@ -1055,12 +1338,13 @@ function updateDungeon(dt) {
         floatText(e.x + e.size / 2, e.y, '-' + (player.atk + player.equips.atk), '#ff6b6b');
         const kx = e.x + e.size / 2 - cx, ky = e.y + e.size / 2 - cy;
         const kl = Math.hypot(kx, ky) || 1;
-        const bx = kx / kl * 24, by = ky / kl * 24;
+        const bx = kx / kl * 12, by = ky / kl * 12;
         if (canStand(e.x + bx, e.y, e.size)) e.x += bx;
         if (canStand(e.x, e.y + by, e.size)) e.y += by;
       }
     }
-    if (hitAny) { playSound('attack'); hitStop = 6; }   // 命中顿帧（约100ms）
+    if (hitAny) { playSound('attack'); hitStop = 6; }
+    else { playSound('attack'); }   // 挥空也出声，避免"点了没反应"
   }
 
   for (const e of enemies) {
@@ -1071,29 +1355,37 @@ function updateDungeon(dt) {
     const pcx = player.x + player.size / 2, pcy = player.y + player.size / 2;
     const d = Math.hypot(pcx - ecx, pcy - ecy) || 1;
     if (e.hurtT <= 0 && d > 40) {
-      // 距离 > 40px 才追，靠近了停下（不用贴脸重叠）
-      const ex = (pcx - ecx) / d * e.speed;
-      const ey = (pcy - ecy) / d * e.speed;
-      // 移动后不能和其他敌人重叠（避免多怪堆叠）
-      const overlapsOther = (x, y) => {
-        return enemies.some(o => o !== e && o.hp > 0 &&
-          x < o.x + o.size && x + e.size > o.x &&
-          y < o.y + o.size && y + e.size > o.y);
-      };
-      // 分轴移动：某轴被墙挡时，另一轴继续滑移（顺墙绕过）
+      // 距离 > 40px 才追，靠近了停下（保证不与玩家重叠）
+      const spd = e.speed * (dt ? dt * 60 : 1);   // 帧率归一
+      const ex = (pcx - ecx) / d * spd;
+      const ey = (pcy - ecy) / d * spd;
+      // 敌人之间允许重叠（不做相互避让）
       let moved = false;
-      if (canStand(e.x + ex, e.y, e.size) && !overlapsOther(e.x + ex, e.y)) { e.x += ex; moved = true; }
-      else if (canStand(e.x, e.y + ey, e.size) && !overlapsOther(e.x, e.y + ey)) { e.y += ey; moved = true; }
+      if (canStand(e.x + ex, e.y, e.size)) { e.x += ex; moved = true; }
+      else if (canStand(e.x, e.y + ey, e.size)) { e.y += ey; moved = true; }
       // 贴墙卡死：连续多帧动不了就随机转向绕行
       if (!moved) {
         e.stuckFrames = (e.stuckFrames || 0) + 1;
-        if (e.stuckFrames > 15) {
+        if (e.stuckFrames > 10) {
+          // 先尝试绕行
           const dirs = [[e.speed, 0], [-e.speed, 0], [0, e.speed], [0, -e.speed]];
           const [dx, dy] = dirs[Math.floor(Math.random() * 4)];
-          if (canStand(e.x + dx, e.y + dy, e.size) && !overlapsOther(e.x + dx, e.y + dy)) {
+          if (canStand(e.x + dx, e.y + dy, e.size)) {
             e.x += dx; e.y += dy;
           }
           e.stuckFrames = 0;
+          e.stuckTotal = (e.stuckTotal || 0) + 1;
+          // 卡太久（约3秒）→ 重定位到玩家附近的空地，避免玩家满地图找怪
+          if (e.stuckTotal > 18) {
+            for (let tries = 0; tries < 20; tries++) {
+              const ang = Math.random() * Math.PI * 2;
+              const rad = 90 + Math.random() * 120;
+              const nx = pcx + Math.cos(ang) * rad - e.size / 2;
+              const ny = pcy + Math.sin(ang) * rad - e.size / 2;
+              if (canStand(nx, ny, e.size)) { e.x = nx; e.y = ny; break; }
+            }
+            e.stuckTotal = 0;
+          }
         }
       } else {
         e.stuckFrames = 0;
@@ -1109,6 +1401,10 @@ function updateDungeon(dt) {
     }
   }
   if (player.invuln > 0) player.invuln--;
+
+  // 实体分离器：把重叠的敌人推开，且敌人不能压在玩家身上
+  // （无论重叠由生成/击退/追击造成，都在这统一修正）
+  separateEntities();
 
   enemies = enemies.filter(e => {
     if (e.hp <= 0) {
@@ -1187,21 +1483,35 @@ function updateDungeon(dt) {
     return true;
   });
 
-  if (aabb(stairs, player)) { depth++; playSound('door'); genFloor(); }
+  // 楼梯：寻路移动时不自动下潜（避免点商店路过楼梯掉层），需手动走或点击
+  if (!pendingAct && aabb(stairs, player)) {
+    if (bossRef && bossRef.hp > 0) { playSound('error'); toast('Boss 未击败，楼梯被封印！'); player.x -= 20; }
+    else { depth++; playSound('door'); genFloor(); }
+  }
 
-  // 死亡 → 回小镇（扣 20% 金币，丢当层进度）
+  // 死亡 → 回小镇（惩罚已减轻：扣 10% 金币、装备等级各降 1 级、深度回退一半）
   if (player.hp <= 0) {
-    const lost = Math.floor(player.gold * 0.2);
+    const lost = Math.floor(player.gold * 0.1);
     player.gold -= lost;
-    player.equips = { atk: 0, speed: 0, lifesteal: 0 };   // 死亡丢装备
-    player.equipN = { sword: 0, boots: 0, charm: 0 };
+    // 装备等级各降 1（不清空，避免一次翻车全吞）
+    let downgraded = 0;
+    for (const slot of ['sword', 'boots', 'charm']) {
+      if (player.equipN[slot] > 0) { player.equipN[slot]--; downgraded++; }
+    }
+    // 按剩余等级重算装备加成
+    player.equips = { atk: 0, speed: 0, lifesteal: 0 };
+    if (player.equipN.sword > 0) player.equips.atk = [0, 6, 9, 11][player.equipN.sword] || 0;
+    if (player.equipN.boots > 0) player.equips.speed = [0, 1.5, 2.5, 3][player.equipN.boots] || 0;
+    if (player.equipN.charm > 0) player.equips.lifesteal = [0, 3, 5, 6][player.equipN.charm] || 0;
     player.lastDepth = Math.max(1, Math.floor(depth / 2));   // 死亡电梯回退一半深度
-    saveGame();
-    deathOverlay = 120;
-    deathInfo = `你死了 · 损失 ${lost} 金币 · 装备丢失 · 下次从第 ${player.lastDepth} 层继续`;
     playSound('error');
     scene = 'town';
     genTown(true);
+    // 先回血到 50%，再存档（避免把负血写进存档）
+    player.hp = Math.round(player.maxHp * 0.5);
+    saveGame();
+    deathOverlay = 600;
+    deathInfo = `损失 ${lost} 金币${downgraded > 0 ? ' · 装备等级各-1' : ''} · 深度回退到 ${player.lastDepth} · 复活 50% 血`;
   }
 }
 
@@ -1338,13 +1648,17 @@ function drawPlayerSprite() {
 
 function drawParticles() {
   particles = particles.filter(p => p.life > 0);
-  ctx.font = 'bold 14px system-ui, sans-serif';
+  ctx.font = 'bold 15px system-ui, sans-serif';
   ctx.textAlign = 'center';
   for (const p of particles) {
     p.life--;
     p.y += p.vy;
     const a = Math.max(0, p.life / p.maxLife);
     ctx.globalAlpha = a;
+    // 黑色描边（保证在任何底色上都看得清）
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+    ctx.strokeText(p.text, p.x, p.y);
     ctx.fillStyle = p.color;
     ctx.fillText(p.text, p.x, p.y);
   }
@@ -1383,53 +1697,119 @@ function drawIntro() {
   options.push({ label: '新游戏', sub: '清空进度重新开始' });
   options.push({ label: '音乐：' + (musicMuted ? '关' : '开'), sub: '按 M 切换' });
 
-  const optStartY = 220;
-  const optH = 58;
+  const optStartY = 224;
+  const optH = 66;
   options.forEach((opt, i) => {
     const oy = optStartY + i * optH;
     const selected = i === menuIndex;
-    // 高亮背景
-    ctx.fillStyle = selected ? 'rgba(255,215,94,0.22)' : 'rgba(255,255,255,0.04)';
-    ctx.fillRect(W / 2 - 180, oy - 30, 360, optH - 8);
+    // 高亮背景（框内留足上下内边距，副标题不压框线）
+    ctx.fillStyle = selected ? 'rgba(255,215,94,0.22)' : 'rgba(255,255,255,0.05)';
+    ctx.fillRect(W / 2 - 180, oy - 30, 360, 58);
     if (selected) {
       ctx.strokeStyle = '#ffd75e';
       ctx.lineWidth = 2;
-      ctx.strokeRect(W / 2 - 180, oy - 30, 360, optH - 8);
+      ctx.strokeRect(W / 2 - 180, oy - 30, 360, 58);
     }
     // 主选项文字
     ctx.fillStyle = selected ? '#ffd75e' : '#e0e0e0';
-    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.font = 'bold 21px system-ui, sans-serif';
     ctx.fillText(opt.label, W / 2, oy);
-    // 副标题
-    ctx.fillStyle = '#8b93a3';
-    ctx.font = '13px system-ui, sans-serif';
-    ctx.fillText(opt.sub, W / 2, oy + 20);
+    // 副标题（在主文字下方 18px，仍在框内）
+    ctx.fillStyle = selected ? '#d8c98a' : '#b9c1cf';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(opt.sub, W / 2, oy + 18);
   });
 
   // 底部提示
-  ctx.fillStyle = '#8b93a3';
+  ctx.fillStyle = '#b9c1cf';
   ctx.font = '14px system-ui, sans-serif';
-  ctx.fillText('↑↓ / W S 选择 · 回车 确认', W / 2, optStartY + options.length * optH + 20);
-  ctx.fillText('WASD 移动 · E 交互 · 空格攻击 · Q 药水 · F 食物 · G 出货 · R 返回', W / 2, optStartY + options.length * optH + 42);
+  ctx.fillText('鼠标点击选择 · 或 ↑↓ 选择 + 回车确认', W / 2, optStartY + options.length * optH + 20);
+  ctx.fillText('游戏内纯鼠标可玩：点地面走路 / 点建筑开会话 / 点农田种地', W / 2, optStartY + options.length * optH + 42);
+
+  // 新游戏二次确认弹窗
+  if (confirmNewGame) {
+    ctx.fillStyle = 'rgba(0,0,0,0.82)';
+    ctx.fillRect(0, 0, W, H);
+    const cw = 440, ch = 150, cx0 = W / 2 - cw / 2, cy0 = 250;
+    ctx.fillStyle = '#1e2028';
+    ctx.fillRect(cx0, cy0, cw, ch);
+    ctx.strokeStyle = '#ff6b6b'; ctx.lineWidth = 2;
+    ctx.strokeRect(cx0, cy0, cw, ch);
+    ctx.fillStyle = '#ff6b6b';
+    ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('新游戏会清空当前存档', W / 2, cy0 + 44);
+    ctx.fillStyle = '#c0c6d0';
+    ctx.font = '14px system-ui, sans-serif';
+    ctx.fillText('确定要重新开始吗？', W / 2, cy0 + 72);
+    // 按钮
+    ctx.fillStyle = 'rgba(214,58,58,0.85)';
+    ctx.fillRect(W / 2 - 180, 320, 160, 46);
+    ctx.fillStyle = 'rgba(70,80,100,0.85)';
+    ctx.fillRect(W / 2 + 20, 320, 160, 46);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 16px system-ui, sans-serif';
+    ctx.fillText('确定重开', W / 2 - 100, 348);
+    ctx.fillText('取消', W / 2 + 100, 348);
+    ctx.textAlign = 'left';
+  }
 
   ctx.textAlign = 'left';
 }
 
 function drawDeath() {
   deathOverlay--;
-  ctx.fillStyle = 'rgba(0,0,0,0.8)';
+  ctx.fillStyle = 'rgba(0,0,0,0.85)';
   ctx.fillRect(0, 0, W, H);
   ctx.fillStyle = '#ff6b6b';
   ctx.font = 'bold 34px system-ui, sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText('你死了', W / 2, H / 2 - 40);
+  ctx.fillText('你死了', W / 2, H / 2 - 70);
   ctx.fillStyle = '#fff';
   ctx.font = '18px system-ui, sans-serif';
-  ctx.fillText(deathInfo, W / 2, H / 2);
-  ctx.fillStyle = '#ffd75e';
-  ctx.font = 'bold 20px system-ui, sans-serif';
-  ctx.fillText('按 R 再下矿洞 · 按任意键回小镇', W / 2, H / 2 + 50);
+  ctx.fillText(deathInfo, W / 2, H / 2 - 26);
+
+  // 可点击按钮：重新下矿 / 回小镇
+  const bw = 170, bh = 50, by = H / 2 + 20;
+  ctx.fillStyle = 'rgba(214,58,58,0.9)';
+  ctx.fillRect(W / 2 - bw - 12, by, bw, bh);
+  ctx.strokeStyle = '#ff9b9b'; ctx.lineWidth = 2;
+  ctx.strokeRect(W / 2 - bw - 12, by, bw, bh);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 17px system-ui, sans-serif';
+  ctx.fillText('再下矿洞 (R)', W / 2 - bw / 2 - 12, by + 32);
+
+  ctx.fillStyle = 'rgba(70,80,100,0.9)';
+  ctx.fillRect(W / 2 + 12, by, bw, bh);
+  ctx.strokeStyle = '#aab2c0'; ctx.lineWidth = 2;
+  ctx.strokeRect(W / 2 + 12, by, bw, bh);
+  ctx.fillStyle = '#fff';
+  ctx.fillText('回小镇', W / 2 + bw / 2 + 12, by + 32);
+
+  ctx.fillStyle = '#9aa3b2';
+  ctx.font = '13px system-ui, sans-serif';
+  ctx.fillText('点击按钮选择 · 点空白处回小镇', W / 2, H / 2 + 96);
   ctx.textAlign = 'left';
+}
+
+// 死亡结算面板的鼠标点击
+function handleDeathClick(mx, my) {
+  const bw = 170, bh = 50, by = H / 2 + 20;
+  if (my >= by && my <= by + bh) {
+    if (mx >= W / 2 - bw - 12 && mx <= W / 2 - 12) {
+      // 再下矿洞
+      deathOverlay = 0;
+      scene = 'dungeon';
+      depth = Math.max(1, player.lastDepth);
+      genFloor();
+      return;
+    }
+    if (mx >= W / 2 + 12 && mx <= W / 2 + bw + 12) {
+      deathOverlay = 0;   // 回小镇
+      return;
+    }
+  }
+  deathOverlay = 0;   // 点其他位置也关闭
 }
 
 function drawPauseOverlay() {
@@ -1438,10 +1818,19 @@ function drawPauseOverlay() {
   ctx.fillStyle = '#ffd75e';
   ctx.font = 'bold 30px system-ui, sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText('暂停中', W / 2, H / 2 - 10);
+  ctx.fillText('暂停中', W / 2, H / 2 - 50);
   ctx.fillStyle = '#fff';
   ctx.font = '16px system-ui, sans-serif';
-  ctx.fillText('按 ESC 继续游戏', W / 2, H / 2 + 24);
+  ctx.fillText('点击下方按钮继续（或按 ESC）', W / 2, H / 2 - 14);
+  // 可点击的继续按钮
+  const bw = 200, bh = 50, bx = W / 2 - bw / 2, by = H / 2 + 16;
+  ctx.fillStyle = 'rgba(70,140,90,0.92)';
+  ctx.fillRect(bx, by, bw, bh);
+  ctx.strokeStyle = '#7fe3a0'; ctx.lineWidth = 2;
+  ctx.strokeRect(bx, by, bw, bh);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 18px system-ui, sans-serif';
+  ctx.fillText('继续游戏', W / 2, by + 32);
   ctx.textAlign = 'left';
 }
 
@@ -1463,14 +1852,14 @@ function drawMenu() {
     ];
     drawMenuPanel('商店', items);
   } else if (openMenu === 'smith') {
-    const cost = 20 + (player.atk - 14);
+    const cost = Math.round(20 * Math.pow(1.35, player.smithN || 0));
     items = [
-      { label: `强化武器（攻击+4 · 生命上限+10）`, cost, action: () => { player.atk += 4; player.maxHp += 10; player.hp = Math.min(player.maxHp, player.hp + 10); }, ok: player.gold >= cost },
+      { label: `强化武器（攻击+4 · 生命上限+10）`, cost, action: () => { player.atk += 4; player.maxHp += 10; player.hp = Math.min(player.maxHp, player.hp + 10); player.smithN = (player.smithN || 0) + 1; }, ok: player.gold >= cost },
     ];
     drawMenuPanel('铁匠铺', items);
   } else if (openMenu === 'house') {
     items = [
-      { label: gameTime >= 18 * 60 ? '睡觉（回满体力·推进一天）' : '睡觉（需 18:00 后）', cost: null, action: () => { interactHouse(); }, ok: gameTime >= 18 * 60 && lastSleptDay !== gameDay },
+      { label: gameTime >= 16 * 60 ? '睡觉（回满体力·推进一天）' : '睡觉（需 16:00 后）', cost: null, action: () => { interactHouse(); }, ok: gameTime >= 16 * 60 && lastSleptDay !== gameDay },
       { label: `烹饪（3 食物 → 1 料理，回 40 体力）`, cost: null, action: () => { if (player.food >= 3) { player.food -= 3; player.meals++; toast('做出一道料理 +1'); } else toast('食物不足（需 3）'); }, ok: player.food >= 3 },
     ];
     drawMenuPanel('住宅', items);
@@ -1484,7 +1873,7 @@ function drawMenu() {
 function drawMenuPanel(title, items) {
   const panelW = 460;
   const itemH = 52;
-  const panelH = 90 + items.length * itemH;
+  const panelH = 90 + items.length * itemH + 28;   // 额外留 footer 空间，避免压住最后一项
   const px = W / 2 - panelW / 2, py = H / 2 - panelH / 2;
   ctx.fillStyle = 'rgba(30,32,40,0.95)';
   ctx.fillRect(px, py, panelW, panelH);
@@ -1508,17 +1897,17 @@ function drawMenuPanel(title, items) {
     ctx.fillRect(px + 12, iy, panelW - 24, itemH - 8);
     if (hovered) { ctx.strokeStyle = '#ffd75e'; ctx.lineWidth = 1.5; ctx.strokeRect(px + 12, iy, panelW - 24, itemH - 8); }
     ctx.textAlign = 'left';
-    ctx.fillStyle = it.ok ? '#fff' : '#666';
+    ctx.fillStyle = it.ok ? '#fff' : '#9aa3b2';
     ctx.font = '16px system-ui, sans-serif';
     ctx.fillText(`${i + 1}. ${it.label}`, px + 28, iy + 26);
     ctx.textAlign = 'right';
     ctx.fillStyle = it.cost === null ? '#888' : (it.ok ? '#7fe3a0' : '#ff6b6b');
-    ctx.fillText(it.cost === null ? '已拥有' : `${it.cost} 金`, px + panelW - 28, iy + 26);
+    ctx.fillText(it.cost === null ? (it.label.includes('已拥有') ? '已拥有' : '—') : `${it.cost} 金`, px + panelW - 28, iy + 26);
     ctx.textAlign = 'center';
   });
-  ctx.fillStyle = '#8b93a3';
+  ctx.fillStyle = '#b9c1cf';
   ctx.font = '14px system-ui, sans-serif';
-  ctx.fillText('按数字键购买 · ESC 关闭', W / 2, py + panelH - 16);
+  ctx.fillText(title === '住宅' ? '点击选项使用 · 点面板外关闭' : '点击选项购买 · 点面板外关闭', W / 2, py + panelH - 14);
 }
 
 function drawCropMenu() {
@@ -1547,24 +1936,54 @@ function drawCropMenu() {
     ctx.fillStyle = '#fff';
     ctx.font = 'bold 15px system-ui, sans-serif';
     ctx.fillText(`${i + 1}. ${crop.name}`, cx + 28, cy + 18);
-    ctx.fillStyle = '#8b93a3';
+    ctx.fillStyle = '#b9c1cf';
     ctx.font = '12px system-ui, sans-serif';
     const seasonStr = crop.seasons.map(s => SEASONS[s]).join('/');
     ctx.fillText(`${seasonStr}季 · ${crop.days}天 · ${crop.price}金`, cx + 28, cy + 36);
     ctx.textAlign = 'center';
   });
-  ctx.fillStyle = '#8b93a3';
+  ctx.fillStyle = '#b9c1cf';
   ctx.font = '14px system-ui, sans-serif';
-  ctx.fillText('ESC 关闭 · 选中的作物将用于播种', W / 2, py + panelH - 14);
+  ctx.fillText('点击作物选择 · 点面板外或 ESC 关闭', W / 2, py + panelH - 14);
 }
 
 // 任务栏（右上角常驻显示当前任务进度）
 function drawQuestBar() {
-  if (!player.quest) return;
+  // 新手引导：没有任务时显示常驻目标条（含浇水步骤，不再是 1.8 秒 toast）
+  if (!player.quest) {
+    if (!introShown || scene !== 'town') return;
+    if (player.cropsGrown > 0) return;   // 收过作物就不再提示
+    const planted = farmTiles.reduce((n, row) => n + row.filter(t => t.state >= 2).length, 0);
+    const watered = farmTiles.reduce((n, row) => n + row.filter(t => t.state === 2 && t.watered).length, 0);
+    const qw = 250, qh = 86, qx = W - qw - 10, qy = 56;
+    ctx.fillStyle = 'rgba(20,22,30,0.92)';
+    ctx.fillRect(qx, qy, qw, qh);
+    ctx.strokeStyle = planted >= 3 && watered >= 3 ? '#7fe3a0' : '#ffd75e';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(qx, qy, qw, qh);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = '#ffd75e';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.fillText(planted >= 3 && watered >= 3 ? '✅ 该睡觉了' : '开始游戏', qx + 10, qy + 19);
+    const done1 = (n) => n >= 3 ? '✓' : '';
+    ctx.fillStyle = planted >= 3 ? '#7fe3a0' : '#fff';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(`① 拿种子种下 3 格  ${planted}/3 ${done1(planted)}`, qx + 10, qy + 37);
+    ctx.fillStyle = watered >= 3 ? '#7fe3a0' : (planted >= 3 ? '#ffd75e' : '#9aa3b2');
+    ctx.fillText(`② 每格再点一下浇水 ${watered}/3 ${done1(watered)}`, qx + 10, qy + 55);
+    ctx.fillStyle = gameTime >= 16 * 60 ? '#ffd75e' : '#9aa3b2';
+    ctx.fillText(`③ 16 点后回住宅睡觉${gameTime >= 16 * 60 ? ' ← 现在可以' : ''}`, qx + 10, qy + 73);
+    return;
+  }
   const q = player.quest;
+  // 矿洞里只显示"打怪"类任务；种田任务在矿洞里收起（避免误导玩家）
+  if (scene === 'dungeon' && q.type !== 'kill') return;
   const progress = q.type === 'kill' ? player.kills - q.startKills : player.cropsGrown - q.startCrops;
   const pct = Math.min(1, Math.max(0, progress / q.target));
-  const qw = 240, qh = 64, qx = W - qw - 10, qy = 56;
+  const qw = 240, qh = 64, qx = W - qw - 10;
+  // 矿洞里任务栏下移，避免盖住"返回小镇"按钮（y 52..76）
+  const qy = scene === 'dungeon' ? 86 : 56;
 
   // 面板
   ctx.fillStyle = 'rgba(20,22,30,0.9)';
@@ -1585,7 +2004,7 @@ function drawQuestBar() {
   ctx.font = '12px system-ui, sans-serif';
   const desc = q.type === 'kill'
     ? `${q.giver}：打 ${q.target} 只怪`
-    : `${q.giver}：种 ${q.target} 个作物`;
+    : `${q.giver}：收获 ${q.target} 个作物`;
   ctx.fillText(desc, qx + 10, qy + 38);
 
   ctx.fillStyle = '#9fd6ff';
@@ -1636,42 +2055,102 @@ function drawHUD() {
 
   // 金币
   ctx.fillStyle = '#ffd75e';
+  ctx.font = '13px system-ui, sans-serif';
   ctx.fillText(`金币 ${player.gold}`, 280, 14);
-  // 药水
+  // 药水按钮（可点击使用，第二行）
+  ctx.fillStyle = 'rgba(127,227,160,0.18)';
+  ctx.fillRect(280, 21, 68, 19);
+  ctx.strokeStyle = 'rgba(127,227,160,0.7)'; ctx.lineWidth = 1;
+  ctx.strokeRect(280, 21, 68, 19);
   ctx.fillStyle = '#7fe3a0';
-  ctx.fillText(`药水 ${player.potions}`, 280, 29);
+  ctx.font = '12px system-ui, sans-serif';
+  ctx.fillText(`药水 ${player.potions}`, 287, 34);
+  // 食物按钮（第二行）
+  ctx.fillStyle = 'rgba(255,184,107,0.18)';
+  ctx.fillRect(354, 21, 76, 19);
+  ctx.strokeStyle = 'rgba(255,184,107,0.7)'; ctx.lineWidth = 1;
+  ctx.strokeRect(354, 21, 76, 19);
+  ctx.fillStyle = '#ffb86b';
+  ctx.fillText(player.meals > 0 ? `料理 ${player.meals}` : `食物 ${player.food}`, 361, 34);
 
   if (scene === 'dungeon') {
     ctx.fillStyle = '#9fd6ff';
+    ctx.font = '13px system-ui, sans-serif';
     ctx.fillText(`第 ${depth} 层`, 380, 14);
-    // 装备加成 + 槽位说明
-    const eq = player.equips;
+    // 装备加成 + 槽位说明（第二行右侧区域，不与按钮重叠）
     const slots = ['sword', 'boots', 'charm'].filter(t => player.equipN[t] > 0);
     const slotNames = { sword: '剑', boots: '靴', charm: '符' };
     const eqText = `槽位${slots.length}/2 ${slots.map(s => slotNames[s] + player.equipN[s] + '级').join('·') || '空'}`;
     ctx.fillStyle = '#ffb86b';
-    ctx.fillText(eqText, 380, 29);
-    ctx.fillStyle = '#8b93a3';
-    ctx.fillText('WASD 移动 · 空格攻击 · Q 药水 · R 返回', W - 250, 14);
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(eqText, 440, 34);
+    // 可点击的"返回小镇"按钮
+    ctx.fillStyle = 'rgba(20,22,30,0.9)';
+    ctx.fillRect(W - 112, 50, 100, 32);
+    ctx.strokeStyle = '#ffd75e';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(W - 112, 50, 100, 32);
+    ctx.fillStyle = '#ffd75e';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('← 返回小镇', W - 62, 70);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#b9c1cf';
+    ctx.fillText('点击移动/攻击 · 右键攻击', W - 250, 14);
+    // Boss 顶部血条
+    if (bossRef && bossRef.hp > 0) {
+      const bw = 400, bx = W / 2 - bw / 2, by = 92;
+      ctx.fillStyle = 'rgba(20,10,10,0.85)';
+      ctx.fillRect(bx - 4, by - 4, bw + 8, 26);
+      ctx.strokeStyle = '#ff6b6b'; ctx.lineWidth = 2;
+      ctx.strokeRect(bx - 4, by - 4, bw + 8, 26);
+      ctx.fillStyle = '#4a1414';
+      ctx.fillRect(bx, by, bw, 18);
+      ctx.fillStyle = '#d63a3a';
+      ctx.fillRect(bx, by, bw * Math.max(0, bossRef.hp / bossRef.maxHp), 18);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`第 ${depth} 层 BOSS  ${Math.max(0, Math.round(bossRef.hp))} / ${bossRef.maxHp}`, W / 2, by + 13);
+      ctx.textAlign = 'left';
+    }
   } else {
     ctx.fillStyle = '#9fd6ff';
-    ctx.fillText(`第 ${gameDay} 天 ${SEASONS[currentSeason()]}季 ${timeStr()}`, 380, 14);
-    ctx.fillStyle = '#c9a86a';
-    ctx.fillText(`种子 ${player.seeds} · 食物 ${player.food}${player.sprinkler ? ' · 洒水器✓' : ''}${player.copperHoe ? ' · 铜锄✓' : ''}`, 380, 29);
-    ctx.fillStyle = '#ffb86b';
-    ctx.fillText(`作物: ${CROPS[player.cropType].name} (1-6 切换)`, 560, 14);
-    ctx.fillStyle = '#8b93a3';
-    ctx.fillText('E 交互 · C 作物 · G 出货', W - 190, 29);
+    ctx.font = '13px system-ui, sans-serif';
+    const seasonLeft = daysLeftInSeason();
+    ctx.fillText(`第 ${gameDay} 天 · ${SEASONS[currentSeason()]}季 · 剩 ${seasonLeft} 天 · ${timeStr()}`, 372, 14);
+    // 资源行（第二行，从 440 起，避开药水/食物按钮）
+    ctx.fillStyle = '#e8d0a0';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(`种子 ${player.seeds}${player.chickens > 0 ? ' · 鸡' + player.chickens : ''}${player.sprinkler ? ' · 洒水器✓' : ''}${player.copperHoe ? ' · 铜锄✓' : ''}`, 440, 34);
+    // 作物选择按钮（可点击，视觉上像按钮）
+    ctx.fillStyle = 'rgba(255,215,94,0.18)';
+    ctx.fillRect(700, 3, 120, 22);
+    ctx.strokeStyle = 'rgba(255,215,94,0.7)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(700, 3, 120, 22);
+    ctx.fillStyle = '#ffd75e';
+    ctx.font = 'bold 12px system-ui, sans-serif';
+    ctx.fillText(`作物: ${CROPS[player.cropType].name} ▾`, 707, 18);
+
   }
 
+  // 处理 toast 队列
+  updateToast();
   if (toastT > 0) {
-    toastT--;
-    ctx.fillStyle = 'rgba(0,0,0,0.75)';
+    ctx.fillStyle = 'rgba(0,0,0,0.82)';
     const tw = ctx.measureText(toastMsg).width;
-    ctx.fillRect(W / 2 - tw / 2 - 10, H - 46, tw + 20, 26);
+    ctx.fillRect(W / 2 - tw / 2 - 10, H - 52, tw + 20, 26);
     ctx.fillStyle = '#fff';
     ctx.textAlign = 'center';
-    ctx.fillText(toastMsg, W / 2, H - 33);
+    ctx.fillText(toastMsg, W / 2, H - 39);
+    // 队列中还有几条的指示
+    if (toastQueue.length > 0) {
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      ctx.font = '11px system-ui, sans-serif';
+      ctx.fillText(`+${toastQueue.length}`, W / 2 + tw / 2 + 22, H - 39);
+      ctx.font = '13px system-ui, sans-serif';
+    }
     ctx.textAlign = 'left';
   }
   ctx.textBaseline = 'alphabetic';   // 恢复，避免泄漏到主菜单/其他绘制
@@ -1684,6 +2163,8 @@ function loop(now) {
   walkTick++;   // 行走动画帧计数
   // BGM 场景切换
   switchBGM();
+  updateHintText();
+  updateHintText();
   if (gamePaused) {
     if (scene === 'town') renderTown(); else renderDungeon();
     drawPauseOverlay();
@@ -1698,7 +2179,8 @@ function loop(now) {
     return;
   }
   if (hitStop > 0) {
-    hitStop--;   // 命中顿帧：跳过更新，只渲染
+    hitStop--;   // 命中顿帧：只冻结移动/敌人，攻击冷却照常推进
+    if (player.attackCd > 0) player.attackCd--;
     if (scene === 'town') renderTown(); else renderDungeon();
   } else if (introShown) {
     if (scene === 'town') { updateTown(dt); renderTown(); }
@@ -1715,29 +2197,29 @@ window.addEventListener('keydown', e => {
   if (audioCtx.state === 'suspended') audioCtx.resume();   // 首次按键恢复音频
   if (openMenu) {
     // 菜单打开时：ESC 关闭，数字键购买/选择
-    if (k === 'escape') { openMenu = null; return; }
+    if (k === 'escape') { openMenu = null; playSound('click'); return; }
     if (openMenu === 'shop') {
-      if (k === '1' && player.gold >= 15) { player.gold -= 15; player.potions++; player.seeds += 3; saveGame(); playSound('pickup'); toast('+1 药水 +3 种子'); openMenu = null; }
-      else if (k === '2' && !player.sprinkler && player.gold >= 100) { player.gold -= 100; player.sprinkler = true; saveGame(); playSound('levelup'); toast('购买洒水器'); openMenu = null; }
-      else if (k === '3' && !player.copperHoe && player.gold >= 80) { player.gold -= 80; player.copperHoe = true; saveGame(); playSound('levelup'); toast('购买铜锄头'); openMenu = null; }
+      if (k === '1' && player.gold >= 15) { player.gold -= 15; player.potions++; player.seeds += 3; saveGame(); playSound('pickup'); toast('+1 药水 +3 种子'); }
+      else if (k === '2' && !player.sprinkler && player.gold >= 100) { player.gold -= 100; player.sprinkler = true; saveGame(); playSound('levelup'); toast('购买洒水器'); }
+      else if (k === '3' && !player.copperHoe && player.gold >= 80) { player.gold -= 80; player.copperHoe = true; saveGame(); playSound('levelup'); toast('购买铜锄头'); }
       else if (k === '4' && player.gold >= 50) { player.gold -= 50; player.chickens++; saveGame(); playSound('pickup'); toast(`购买小鸡，当前 ${player.chickens} 只`); openMenu = null; }
       else if (k === '1' || k === '2' || k === '3' || k === '4') { playSound('error'); toast('金币不足'); }
       else { playSound('error'); }
     } else if (openMenu === 'smith') {
-      const cost = 20 + (player.atk - 14);
-      if (k === '1' && player.gold >= cost) { player.gold -= cost; player.atk += 4; player.maxHp += 10; player.hp = Math.min(player.maxHp, player.hp + 10); saveGame(); playSound('levelup'); toast(`攻击 +4 · 生命上限 +10`); }
+      const cost = Math.round(20 * Math.pow(1.35, player.smithN || 0));
+      if (k === '1' && player.gold >= cost) { player.gold -= cost; player.atk += 4; player.maxHp += 10; player.hp = Math.min(player.maxHp, player.hp + 10); player.smithN = (player.smithN || 0) + 1; saveGame(); playSound('levelup'); toast(`攻击 +4 · 生命上限 +10`); }
       else { playSound('error'); }
     } else if (openMenu === 'crop') {
       if (k >= '1' && k <= '6') { player.cropType = Number(k) - 1; playSound('click'); toast(`选中 ${CROPS[player.cropType].name}`); openMenu = null; }
       else { playSound('error'); }
     } else if (openMenu === 'house') {
-      if (k === '1') { interactHouse(); }
-      else if (k === '2') { if (player.food >= 3) { player.food -= 3; player.meals++; saveGame(); playSound('pickup'); toast('做出一道料理 +1'); } else { playSound('error'); toast('食物不足（需 3）'); } }
+      if (k === '1') { interactHouse(); openMenu = null; }
+      else if (k === '2') { if (player.food >= 3) { player.food -= 3; player.meals++; saveGame(); playSound('pickup'); toast('做出一道料理 +1'); openMenu = null; } else { playSound('error'); toast('食物不足（需 3）'); } }
       else { playSound('error'); }
     }
     return;
   }
-  if (k === 'escape') { gamePaused = !gamePaused; return; }   // ESC 暂停/继续
+  if (k === 'escape') { gamePaused = !gamePaused; playSound('click'); return; }   // ESC 暂停/继续
   if (deathOverlay > 0 && scene === 'town') {
     // 死亡结算：R 再下矿，其他任意键关闭
     if (k === 'r') {
@@ -1815,7 +2297,7 @@ window.addEventListener('keydown', e => {
       saveGame();
     } else { playSound('error'); toast('没有食物了'); }
   }
-  if (k === 'r' && scene === 'dungeon') { returnToTown(); playSound('door'); }
+  if (k === 'r' && scene === 'dungeon') { if (bossRef && bossRef.hp > 0) { toast('Boss 未击败，无法撤离！'); } else { returnToTown(); playSound('door'); } }
 });
 window.addEventListener('keyup', e => {
   const k = e.key.toLowerCase();
@@ -1838,7 +2320,7 @@ canvas.addEventListener('mousemove', e => {
   if (!introShown && scene === 'town') {
     const hasSave = !!localStorage.getItem('townMine_save');
     const optCount = hasSave ? 3 : 2;
-    const optStartY = 220, optH = 58;
+    const optStartY = 224, optH = 66;
     for (let i = 0; i < optCount; i++) {
       const oy = optStartY + i * optH;
       if (mouseX >= W / 2 - 180 && mouseX <= W / 2 + 180 && mouseY >= oy - 30 && mouseY <= oy - 30 + optH - 8) {
@@ -1876,8 +2358,20 @@ canvas.addEventListener('mousedown', e => {
   mouseX = e.clientX - rect.left - canvas.clientLeft;
   mouseY = e.clientY - rect.top - canvas.clientTop;
 
-  // 矿洞：按住左键连续攻击
-  if (scene === 'dungeon' && (e.button === 0 || e.button === 2)) {
+  // 死亡结算层：拦截所有点击（只走死亡面板逻辑）
+  if (deathOverlay > 0) { handleDeathClick(mouseX, mouseY); return; }
+
+  // 暂停层：点击"继续游戏"按钮恢复
+  if (gamePaused) {
+    const bw = 200, bh = 50, bx = W / 2 - bw / 2, by = H / 2 + 16;
+    if (mouseX >= bx && mouseX <= bx + bw && mouseY >= by && mouseY <= by + bh) {
+      gamePaused = false; playSound('click');
+    }
+    return;
+  }
+
+  // 矿洞：右键按住连续攻击（左键是点击移动/点怪攻击）
+  if (scene === 'dungeon' && e.button === 2) {
     mouseDown = true;
   }
 
@@ -1893,68 +2387,360 @@ canvas.addEventListener('mousedown', e => {
     return;
   }
 
+  // 死亡结算面板：鼠标可点按钮
+  if (deathOverlay > 0 && scene === 'town') {
+    handleDeathClick(mouseX, mouseY);
+    return;
+  }
+
+  // HUD 顶栏：药水/食物按钮（城镇与矿洞通用，战斗中也能点）
+  if (mouseY <= 46) {
+    if (e.button === 0 && mouseX >= 280 && mouseX <= 348) {
+      if (player.potions <= 0) { playSound('error'); toast('没有药水'); return; }
+      if (player.hp >= player.maxHp) { playSound('error'); toast('血量已满，先留着'); return; }
+      player.potions--; player.hp = Math.min(player.maxHp, player.hp + Math.round(player.maxHp * 0.4));
+      playSound('pickup'); toast('喝下药水，恢复生命'); saveGame();
+      return;
+    }
+    if (e.button === 0 && mouseX >= 354 && mouseX <= 430) {
+      if (player.energy >= player.maxEnergy && player.hp >= player.maxHp) { playSound('error'); toast('体力和血量都满了，先留着'); return; }
+      if (player.meals > 0) {
+        player.meals--; player.energy = Math.min(player.maxEnergy, player.energy + 40); player.hp = Math.min(player.maxHp, player.hp + 30);
+        playSound('pickup'); toast('吃料理（+40体力 +30血）'); saveGame();
+      } else if (player.food > 0) {
+        player.food--; player.energy = Math.min(player.maxEnergy, player.energy + 12); player.hp = Math.min(player.maxHp, player.hp + 20);
+        playSound('pickup'); toast('吃食物（+12体力 +20血）'); saveGame();
+      } else { playSound('error'); toast('没有食物了'); }
+      return;
+    }
+    // 城镇的作物按钮
+    if (e.button === 0 && scene === 'town' && mouseX >= 700 && mouseX <= 820) {
+      openMenu = 'crop'; playSound('click'); return;
+    }
+    return;   // 其他 HUD 区域吞掉，不当成点地面
+  }
+
   // 游戏内
   if (scene === 'dungeon') {
-    // 矿洞：左键/右键攻击（朝鼠标方向）
     if (e.button === 0 || e.button === 2) {
-      attackToward(mouseX, mouseY);
+      // 点右上角"返回小镇"按钮
+      if (e.button === 0 && mouseX >= W - 112 && mouseX <= W - 12 && mouseY >= 50 && mouseY <= 82) {
+        if (bossRef && bossRef.hp > 0) { playSound('error'); toast('Boss 未击败，无法撤离！'); return; }
+        returnToTown(); playSound('door'); return;
+      }
+      // 左键点敌人 → 攻击（太远则自动贴近后攻击）；左键点空地 → 走过去；右键 → 朝鼠标攻击
+      if (e.button === 0) {
+        // 点怪判定：扩大热区 16px，且取最近的怪（避免点偏就变走路）
+        let hitE = null, hitDist = 1e9;
+        for (const en of enemies) {
+          if (en.hp <= 0) continue;
+          const pad = 16;
+          if (mouseX >= en.x - pad && mouseX <= en.x + en.size + pad &&
+              mouseY >= en.y - pad && mouseY <= en.y + en.size + pad) {
+            const d = Math.hypot((en.x + en.size / 2) - mouseX, (en.y + en.size / 2) - mouseY);
+            if (d < hitDist) { hitDist = d; hitE = en; }
+          }
+        }
+        const pcx = player.x + player.size / 2, pcy = player.y + player.size / 2;
+        if (hitE) {
+          const d = Math.hypot((hitE.x + hitE.size / 2) - pcx, (hitE.y + hitE.size / 2) - pcy);
+          if (d <= 70) { attackToward(hitE.x + hitE.size / 2, hitE.y + hitE.size / 2); }
+          else {
+            // 自动贴近后攻击（不静默变成走路）
+            pendingAct = { kind: 'attackEnemy', tx: hitE.x + hitE.size / 2, ty: hitE.y + hitE.size / 2, data: { ref: hitE }, label: '敌人' };
+            toast('前往敌人…');
+          }
+          return;
+        }
+        // 点楼梯 → 走过去下楼（目标取楼梯中心，到达半径放宽）
+        if (Math.hypot(mouseX - (stairs.x + stairs.size / 2), mouseY - (stairs.y + stairs.size / 2)) <= 34) {
+          walkToAndAct('stairs', stairs.x + stairs.size / 2, stairs.y + stairs.size / 2, {}, '楼梯');
+          return;
+        }
+        // 点空地/岩壁：吸附到最近可走格再走过去
+        let tx = mouseX, ty = mouseY;
+        const tc = Math.floor(mouseX / TILE), tr = Math.floor(mouseY / TILE);
+        if (!map[tr] || map[tr][tc] !== 1) {
+          let best = null, bestD = 1e9;
+          for (let rr = Math.max(0, tr - 3); rr <= Math.min(ROWS - 1, tr + 3); rr++) {
+            for (let cc = Math.max(0, tc - 3); cc <= Math.min(COLS - 1, tc + 3); cc++) {
+              if (map[rr][cc] !== 1) continue;
+              const dd = Math.hypot(cc - tc, rr - tr);
+              if (dd < bestD) { bestD = dd; best = { c: cc, r: rr }; }
+            }
+          }
+          if (best) { tx = best.c * TILE + TILE / 2; ty = best.r * TILE + TILE / 2; }
+        }
+        pendingAct = { kind: 'move', tx, ty, data: {}, label: '' };
+        return;
+      }
+      attackToward(mouseX, mouseY);   // 右键：朝鼠标攻击
     }
   } else if (scene === 'town' && introShown) {
-    // 小镇：左键点击建筑打开菜单
-    if (e.button === 0) {
-      const pc = { x: player.x + player.size / 2, y: player.y + player.size / 2 };
-      // 检查点击是否在建筑（跳过农田，农田走后面的格子点击逻辑）
-      for (const b of townBuildings) {
-        if (b.type === 'farm') continue;
-        const bx = b.c * TILE, by = b.r * TILE, bw = b.w * TILE, bh = b.h * TILE;
-        if (mouseX >= bx - 8 && mouseX <= bx + bw + 8 && mouseY >= by - 8 && mouseY <= by + bh + 8) {
-          if (b.type === 'smith') openMenu = 'smith';
-          else if (b.type === 'shop') openMenu = 'shop';
-          else if (b.type === 'house') openMenu = 'house';
-          return;
-        }
-      }
-      // 点击 NPC 对话
-      for (const npc of NPCS) {
-        const nx = npc.c * TILE, ny = npc.r * TILE;
-        if (mouseX >= nx && mouseX <= nx + TILE && mouseY >= ny && mouseY <= ny + TILE) {
-          npcInteract(npc);
-          return;
-        }
-      }
-      // 点击农田格子：直接对该格执行 锄地/播种/浇水/收获
-      const farm = townBuildings.find(b => b.type === 'farm');
-      if (farm) {
-        const cc = Math.floor(mouseX / TILE), rr = Math.floor(mouseY / TILE);
-        if (cc >= farm.c && cc < farm.c + farm.w && rr >= farm.r && rr < farm.r + farm.h) {
-          interactFarmTile(rr - farm.r, cc - farm.c);
-          return;
-        }
-      }
-      // 点击采集物：采集
-      for (let i = forageables.length - 1; i >= 0; i--) {
-        const f = forageables[i];
-        const fx = f.c * TILE, fy = f.r * TILE;
-        if (mouseX >= fx && mouseX <= fx + TILE && mouseY >= fy && mouseY <= fy + TILE) {
-          if (f.give === 'food') { player.food++; toast(`采集 ${f.name} +1 食物`); }
-          else if (f.type === 'ore') { player.gold += 12; toast(`采集 ${f.name} +12 金币`); }
-          else { player.gold += 6; toast(`采集 ${f.name} +6 金币`); }
-          player.collected++;
-          checkAchievements();
-          forageables.splice(i, 1);
-          saveGame(); playSound('pickup');
-          return;
-        }
-      }
-      // 点击池塘：钓鱼
-      const cc2 = Math.floor(mouseX / TILE), rr2 = Math.floor(mouseY / TILE);
-      if (townGrid[rr2] && townGrid[rr2][cc2] && townGrid[rr2][cc2].gid === 'pond') {
-        fish();
-        return;
+    if (e.button === 0) handleTownClick(mouseX, mouseY);
+  }
+});
+
+// ============ 点击寻路：点击目标 → 自动走过去 → 到达后执行动作 ============
+// pendingAct = { kind, tx, ty, data }  tx/ty 是目标点（格子中心）
+function handleTownClick(mx, my) {
+  const cc = Math.floor(mx / TILE), rr = Math.floor(my / TILE);
+  // HUD 顶栏点击已在 mousedown 里统一处理，这里直接忽略顶栏区域
+  if (my <= 46) return;
+
+  // 1) 建筑
+  for (const b of townBuildings) {
+    if (b.type === 'farm') continue;
+    const bx = b.c * TILE, by = b.r * TILE, bw = b.w * TILE, bh = b.h * TILE;
+    if (mx >= bx - 8 && mx <= bx + bw + 8 && my >= by - 8 && my <= by + bh + 8) {
+      walkToAndAct('building', (b.c + b.w / 2) * TILE, (b.r + b.h) * TILE + TILE * 0.6, { type: b.type }, b.type === 'smith' ? '铁匠铺' : b.type === 'shop' ? '商店' : '住宅');
+      return;
+    }
+  }
+  // 2) NPC
+  for (const npc of NPCS) {
+    const nx = npc.c * TILE, ny = npc.r * TILE;
+    if (mx >= nx && mx <= nx + TILE && my >= ny && my <= ny + TILE) {
+      walkToAndAct('npc', nx + TILE / 2, ny + TILE, { npc }, npc.name);
+      return;
+    }
+  }
+  // 3) 农田格子
+  const farm = townBuildings.find(b => b.type === 'farm');
+  if (farm && cc >= farm.c && cc < farm.c + farm.w && rr >= farm.r && rr < farm.r + farm.h) {
+    walkToAndAct('farm', cc * TILE + TILE / 2, rr * TILE + TILE / 2, { r: rr - farm.r, c: cc - farm.c }, '农田');
+    return;
+  }
+  // 4) 采集物
+  for (let i = forageables.length - 1; i >= 0; i--) {
+    const f = forageables[i];
+    const fx = f.c * TILE, fy = f.r * TILE;
+    if (mx >= fx && mx <= fx + TILE && my >= fy && my <= fy + TILE) {
+      walkToAndAct('forage', fx + TILE / 2, fy + TILE / 2, { index: i }, f.name);
+      return;
+    }
+  }
+  // 5) 池塘（钓鱼）
+  if (townGrid[rr] && townGrid[rr][cc] && townGrid[rr][cc].gid === 'pond') {
+    // 站到池塘相邻的可走格
+    const spot = findAdjacentWalkable(cc, rr);
+    if (spot) walkToAndAct('fish', spot.x, spot.y, {}, '池塘');
+    return;
+  }
+  // 6) 矿洞入口
+  const ex = entrance.c * TILE, ey = entrance.r * TILE;
+  if (mx >= ex - 8 && mx <= ex + TILE + 8 && my >= ey - 8 && my <= ey + TILE + 8) {
+    walkToAndAct('entrance', ex + TILE / 2, ey + TILE / 2, {}, '矿洞入口');
+    return;
+  }
+  // 7) 点空地：走过去（纯移动，不执行动作）
+  const spot = findNearestWalkable(cc, rr);
+  if (spot) {
+    pendingAct = { kind: 'move', tx: spot.x, ty: spot.y, data: {}, label: '' };
+  }
+}
+
+// 找可走的相邻格（用于池塘这种不可走目标）
+function findAdjacentWalkable(c, r) {
+  const dirs = [[0, 1], [0, -1], [1, 0], [-1, 0], [1, 1], [-1, 1], [1, -1], [-1, -1]];
+  for (const [dc, dr] of dirs) {
+    const nc = c + dc, nr = r + dr;
+    if (nc < 0 || nr < 0 || nc >= COLS || nr >= ROWS) continue;
+    if (!townGrid[nr][nc].walk) continue;
+    return { x: nc * TILE + TILE / 2, y: nr * TILE + TILE / 2 };
+  }
+  return null;
+}
+
+// 找最近的可行走点（点空地/不可走点时用）
+function findNearestWalkable(c, r) {
+  if (c >= 0 && r >= 0 && c < COLS && r < ROWS && townGrid[r][c].walk) {
+    return { x: c * TILE + TILE / 2, y: r * TILE + TILE / 2 };
+  }
+  for (let rad = 1; rad <= 4; rad++) {
+    for (let dr = -rad; dr <= rad; dr++) {
+      for (let dc = -rad; dc <= rad; dc++) {
+        const nc = c + dc, nr = r + dr;
+        if (nc < 0 || nr < 0 || nc >= COLS || nr >= ROWS) continue;
+        if (townGrid[nr][nc].walk) return { x: nc * TILE + TILE / 2, y: nr * TILE + TILE / 2 };
       }
     }
   }
-});
+  return null;
+}
+
+// 设定"走到目标后执行"的动作
+function walkToAndAct(kind, tx, ty, data, label) {
+  const act = { kind, tx, ty, data, label };
+  // 同一目标重复点击 → 直接入队（连击/连点场景）
+  const sameTarget = pendingAct &&
+    Math.hypot(pendingAct.tx - tx, pendingAct.ty - ty) < TILE * 0.6;
+  if (sameTarget && actQueue.length < 4) { actQueue.push(act); return; }
+
+  // 不同目标：清空旧队列，立即以新目标为准（避免被旧动作卡住）
+  actQueue = [];
+  pendingAct = null;
+
+  const pcx = player.x + player.size / 2, pcy = player.y + player.size / 2;
+  const dist = Math.hypot(tx - pcx, ty - pcy);
+  // 已经在范围内（1.2 格）→ 立即执行
+  if (dist <= TILE * 1.2) {
+    executeAct(act);
+    return;
+  }
+  pendingAct = act;
+  toast(`前往${label}…`);
+}
+
+// 动作完成后启动队列里的下一个（连续执行，直到需要走路为止）
+function startNextAct() {
+  while (actQueue.length > 0) {
+    const next = actQueue.shift();
+    const pcx = player.x + player.size / 2, pcy = player.y + player.size / 2;
+    if (Math.hypot(next.tx - pcx, next.ty - pcy) <= TILE * 1.2) {
+      executeAct(next);      // 已在范围内 → 立即执行，继续处理队列
+      continue;
+    }
+    pendingAct = next;       // 需要走过去
+    return;
+  }
+}
+
+// 执行动作
+function executeAct(act) {
+  const { kind, data } = act;
+  if (kind === 'building') {
+    if (data.type === 'smith') openMenu = 'smith';
+    else if (data.type === 'shop') openMenu = 'shop';
+    else if (data.type === 'house') openMenu = 'house';
+    playSound('click');   // 开菜单有音效
+  } else if (kind === 'npc') {
+    npcInteract(data.npc);
+  } else if (kind === 'farm') {
+    interactFarmTile(data.r, data.c);
+  } else if (kind === 'forage') {
+    const f = forageables[data.index];
+    if (!f) return;
+    if (f.give === 'food') { player.food++; toast(`采集 ${f.name} +1 食物`); }
+    else if (f.type === 'ore') { player.gold += 12; toast(`采集 ${f.name} +12 金币`); }
+    else { player.gold += 6; toast(`采集 ${f.name} +6 金币`); }
+    player.collected++;
+    checkAchievements();
+    forageables.splice(data.index, 1);
+    saveGame(); playSound('pickup');
+  } else if (kind === 'fish') {
+    fish();
+  } else if (kind === 'entrance') {
+    playSound('door');
+    enterDungeon();
+  } else if (kind === 'stairs') {
+    if (bossRef && bossRef.hp > 0) { playSound('error'); toast('Boss 未击败，楼梯被封印！'); }
+    else { depth++; playSound('door'); genFloor(); }
+  } else if (kind === 'attackEnemy') {
+    const en = data.ref;
+    if (en && en.hp > 0) {
+      attackToward(en.x + en.size / 2, en.y + en.size / 2);
+      // 自动连击：目标还活着且仍有攻击缓冲就继续追击攻击
+      const pcx = player.x + player.size / 2, pcy = player.y + player.size / 2;
+      const d = Math.hypot((en.x + en.size / 2) - pcx, (en.y + en.size / 2) - pcy);
+      if (d > 70) pendingAct = { kind: 'attackEnemy', tx: en.x + en.size / 2, ty: en.y + en.size / 2, data: { ref: en }, label: '敌人' };
+    }
+  }
+}
+
+// 每帧处理"走向目标"（小镇内）
+// ============ BFS 寻路（小镇与矿洞共用）============
+// 返回格子路径 [{c,r},...]（不含起点），无路则 null
+function findPath(sc, sr, tc, tr) {
+  const walkable = (c, r) => {
+    if (c < 0 || r < 0 || c >= COLS || r >= ROWS) return false;
+    if (scene === 'town') return townGrid[r][c].walk;
+    return map[r][c] === 1;
+  };
+  if (!walkable(tc, tr)) return null;
+  if (sc === tc && sr === tr) return [];
+  const key = (c, r) => c + ',' + r;
+  const prev = new Map();
+  const seen = new Set([key(sc, sr)]);
+  const queue = [[sc, sr]];
+  const dirs = [[0, 1], [0, -1], [1, 0], [-1, 0], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  let found = false;
+  while (queue.length) {
+    const [c, r] = queue.shift();
+    if (c === tc && r === tr) { found = true; break; }
+    for (const [dc, dr] of dirs) {
+      const nc = c + dc, nr = r + dr;
+      if (!walkable(nc, nr) || seen.has(key(nc, nr))) continue;
+      // 斜向必须两侧都可走，避免穿墙角
+      if (dc && dr && (!walkable(c + dc, r) || !walkable(c, r + dr))) continue;
+      seen.add(key(nc, nr));
+      prev.set(key(nc, nr), [c, r]);
+      queue.push([nc, nr]);
+    }
+  }
+  if (!found) return null;
+  const path = [];
+  let cur = [tc, tr];
+  while (!(cur[0] === sc && cur[1] === sr)) {
+    path.push({ c: cur[0], r: cur[1] });
+    cur = prev.get(key(cur[0], cur[1]));
+    if (!cur) return null;
+  }
+  return path.reverse();
+}
+
+function updateWalkToTarget(dt) {
+  if (!pendingAct) return;
+  const pcx = player.x + player.size / 2, pcy = player.y + player.size / 2;
+  const sc = Math.floor(pcx / TILE), sr = Math.floor(pcy / TILE);
+
+  // 首次：用 BFS 算路径
+  if (!pendingAct.path) {
+    const tc = Math.floor(pendingAct.tx / TILE), tr = Math.floor(pendingAct.ty / TILE);
+    const path = findPath(sc, sr, tc, tr);
+    if (path === null) {
+      // 无路：直接尝试直线靠近一点，再给提示
+      pendingAct = null;
+      toast('过不去，点近一点的地方走');
+      startNextAct();
+      return;
+    }
+    pendingAct.path = path;
+    pendingAct.pathIdx = 0;
+  }
+
+  // 沿路径走
+  const path = pendingAct.path;
+  let target;
+  if (pendingAct.pathIdx < path.length) {
+    const node = path[pendingAct.pathIdx];
+    target = { x: node.c * TILE + TILE / 2, y: node.r * TILE + TILE / 2 };
+    // 到当前节点附近就前进到下一个
+    if (Math.hypot(target.x - pcx, target.y - pcy) < TILE * 0.55) {
+      pendingAct.pathIdx++;
+      return;
+    }
+  } else {
+    target = { x: pendingAct.tx, y: pendingAct.ty };
+    if (Math.hypot(target.x - pcx, target.y - pcy) <= TILE * 1.0) {
+      const act = pendingAct;
+      pendingAct = null;
+      if (act.kind !== 'move') executeAct(act);
+      startNextAct();   // 队列里还有动作就继续
+      return;
+    }
+  }
+
+  const dx = target.x - pcx, dy = target.y - pcy;
+  const dist = Math.hypot(dx, dy) || 1;
+  const sp = (player.speed + player.equips.speed) * (dt ? dt * 60 : 1);   // 与 WASD 同源速度
+  const nx = player.x + (dx / dist) * sp;
+  const ny = player.y + (dy / dist) * sp;
+  let movedAny = false;
+  if (canStand(nx, player.y, player.size)) { player.x = nx; movedAny = true; }
+  if (canStand(player.x, ny, player.size)) { player.y = ny; movedAny = true; }
+  if (!movedAny) { pendingAct = null; toast('被挡住了，点旁边绕一下'); startNextAct(); }
+}
 
 // 钓鱼
 function fish() {
@@ -1978,11 +2764,11 @@ function npcInteract(npc) {
     const q = player.quest;
     const progress = q.type === 'kill' ? player.kills - q.startKills : player.cropsGrown - q.startCrops;
     if (progress >= q.target) {
-      // 完成
+      // 完成：先清空任务再存档（否则存档里仍是已完成任务，可重复领奖）
       player.gold += q.reward;
-      toast(`完成委托！${npc.name} 奖励你 ${q.reward} 金币`);
-      saveGame();
       player.quest = null;
+      saveGame();
+      toast(`完成委托！${npc.name} 奖励你 ${q.reward} 金币`);
     } else {
       toast(`${npc.name}：还差 ${q.target - progress} 个（${progress}/${q.target}）`);
     }
@@ -1992,7 +2778,7 @@ function npcInteract(npc) {
   if (isGranny) {
     const target = 2 + Math.floor(player.cropsGrown / 3);
     player.quest = { giver: npc.name, type: 'grow', target, reward: 30 + target * 5, startCrops: player.cropsGrown };
-    toast(`村民阿婆：帮我种 ${target} 个作物，报酬 ${player.quest.reward} 金币`);
+    toast(`村民阿婆：帮我收获 ${target} 个作物，报酬 ${player.quest.reward} 金币`);
   } else {
     const target = 3 + Math.floor(player.kills / 5);
     player.quest = { giver: npc.name, type: 'kill', target, reward: 40 + target * 5, startKills: player.kills };
@@ -2006,20 +2792,26 @@ function interactFarmTile(r, c) {
   if (t.state === 0) {
     const hoeCost = player.copperHoe ? 1 : 2;
     t.state = 1; player.energy = Math.max(0, player.energy - hoeCost);
-    saveGame(); playSound('click'); toast(`已锄地（-${hoeCost}体力）`);
+    saveGame(); playSound('click'); toast(`已锄地（-${hoeCost}体力）→ 再点一次播种`);
   } else if (t.state === 1 && player.seeds > 0) {
     const crop = CROPS[player.cropType];
-    if (!crop.seasons.includes(currentSeason())) { playSound('error'); toast(`当前是${SEASONS[currentSeason()]}季，不能种 ${crop.name}`); return; }
+    if (!crop.seasons.includes(currentSeason())) { playSound('error'); toast(`当前是${SEASONS[currentSeason()]}季，不能种 ${crop.name}（点HUD作物按钮换种）`); return; }
+    // 成熟期预警：本季剩余天数不足以成熟
+    if (daysLeftInSeason() <= crop.days) {
+      playSound('error');
+      toast(`本季只剩 ${daysLeftInSeason()} 天，${crop.name} 需 ${crop.days} 天才能成熟，会枯萎！`);
+      return;
+    }
     player.seeds--; t.state = 2; t.cropType = player.cropType; t.days = 0; t.watered = false;
     player.energy = Math.max(0, player.energy - 3); saveGame(); playSound('click');
-    toast(`已播种 ${crop.name}`);
-  } else if (t.state === 1) { playSound('error'); toast('没有种子了'); }
-  else if (t.state === 2 && !t.watered) { t.watered = true; player.energy = Math.max(0, player.energy - 2); saveGame(); playSound('click'); toast('已浇水'); }
+    toast(`已播种 ${crop.name}（${crop.days}天成熟）→ 再点一次浇水`);
+  } else if (t.state === 1) { playSound('error'); toast('没有种子了（去商店买）'); }
+  else if (t.state === 2 && !t.watered) { t.watered = true; player.energy = Math.max(0, player.energy - 2); saveGame(); playSound('click'); toast('已浇水（-2体力），睡觉后生长'); }
   else if (t.state === 2) { playSound('error'); toast('已浇过水，等明天继续'); }
   else if (t.state === 3) {
     const crop = CROPS[t.cropType];
     t.state = 0; t.watered = false;
-    player.gold += crop.price; player.food++; player.seeds += 2;
+    player.gold += crop.price; player.food++; if (Math.random() < 0.35) player.seeds++;
     player.cropsGrown++;
     checkAchievements();
     saveGame(); playSound('pickup'); toast(`收获 ${crop.name} +${crop.price}金币`);
@@ -2028,17 +2820,30 @@ function interactFarmTile(r, c) {
 
 // 主菜单鼠标点击
 function handleMainMenuClick(mx, my) {
+  // 二次确认弹窗：新游戏会清档
+  if (confirmNewGame) {
+    // 确定（左）/ 取消（右）
+    if (my >= 320 && my <= 366) {
+      if (mx >= W / 2 - 180 && mx <= W / 2 - 20) { confirmNewGame = false; resetGame(); introShown = true; genTown(); }
+      else if (mx >= W / 2 + 20 && mx <= W / 2 + 180) { confirmNewGame = false; }
+    }
+    return;
+  }
   const hasSave = !!localStorage.getItem('townMine_save');
   const optCount = hasSave ? 3 : 2;
-  const optStartY = 220, optH = 58;
+  const optStartY = 224, optH = 66;
   for (let i = 0; i < optCount; i++) {
     const oy = optStartY + i * optH;
     if (mx >= W / 2 - 180 && mx <= W / 2 + 180 && my >= oy - 30 && my <= oy - 30 + optH - 8) {
       menuIndex = i;
       const opt = hasSave ? i : i + 1;
-      if (opt === 0) { introShown = true; loadGame(); genTown(); }
-      else if (opt === 1) { resetGame(); introShown = true; genTown(); }
-      else { musicMuted = !musicMuted; applyMusicMute(); }
+      playSound('click'); if (opt === 0) { introShown = true; loadGame(); genTown(); toast('欢迎回来！点农田继续经营，或点矿洞入口下矿'); }
+      else if (opt === 1) {
+        // 有存档 → 弹确认；没存档 → 直接开始
+        if (hasSave) { confirmNewGame = true; playSound('click'); }
+        else { resetGame(); introShown = true; genTown(); toast('先种下 3 格种子并浇水，16 点后回住宅睡觉推进一天'); }
+      }
+      else { musicMuted = !musicMuted; applyMusicMute(); playSound('click'); }
       return;
     }
   }
@@ -2048,41 +2853,46 @@ function handleMainMenuClick(mx, my) {
 function handleMenuClick(mx, my, button) {
   if (button !== 0) return;   // 只处理左键
   if (openMenu === 'shop') {
-    const panelW = 460, itemH = 52, panelH = 90 + 4 * itemH;
+    const panelW = 460, itemH = 52, panelH = 90 + 4 * itemH + 28;
     const px = W / 2 - panelW / 2, py = H / 2 - panelH / 2;
     for (let i = 0; i < 4; i++) {
       const iy = py + 80 + i * itemH;
       if (mx >= px + 12 && mx <= px + panelW - 12 && my >= iy && my <= iy + itemH - 8) {
-        if (i === 0 && player.gold >= 15) { player.gold -= 15; player.potions++; player.seeds += 3; saveGame(); playSound('pickup'); toast('+1 药水 +3 种子'); openMenu = null; }
-        else if (i === 1 && !player.sprinkler && player.gold >= 100) { player.gold -= 100; player.sprinkler = true; saveGame(); playSound('levelup'); toast('购买洒水器'); openMenu = null; }
-        else if (i === 2 && !player.copperHoe && player.gold >= 80) { player.gold -= 80; player.copperHoe = true; saveGame(); playSound('levelup'); toast('购买铜锄头'); openMenu = null; }
-        else if (i === 3 && player.gold >= 50) { player.gold -= 50; player.chickens++; saveGame(); playSound('pickup'); toast(`购买小鸡，当前 ${player.chickens} 只`); openMenu = null; }
+        if (i === 0 && player.gold >= 15) { player.gold -= 15; player.potions++; player.seeds += 3; saveGame(); playSound('pickup'); toast('+1 药水 +3 种子'); }
+        else if (i === 1 && !player.sprinkler && player.gold >= 100) { player.gold -= 100; player.sprinkler = true; saveGame(); playSound('levelup'); toast('购买洒水器'); }
+        else if (i === 2 && !player.copperHoe && player.gold >= 80) { player.gold -= 80; player.copperHoe = true; saveGame(); playSound('levelup'); toast('购买铜锄头'); }
+        else if (i === 3 && player.gold >= 50) { player.gold -= 50; player.chickens++; saveGame(); playSound('pickup'); toast(`购买小鸡，当前 ${player.chickens} 只`); }
         else { playSound('error'); toast('金币不足'); }
         return;
       }
     }
+    if (mx < px || mx > px + panelW || my < py || my > py + panelH) { openMenu = null; playSound('click'); return; }
   } else if (openMenu === 'smith') {
-    const panelW = 460, itemH = 52, panelH = 90 + 1 * itemH;
+    const panelW = 460, itemH = 52, panelH = 90 + 1 * itemH + 28;
     const px = W / 2 - panelW / 2, py = H / 2 - panelH / 2;
     const iy = py + 80;
     if (mx >= px + 12 && mx <= px + panelW - 12 && my >= iy && my <= iy + itemH - 8) {
-      const cost = 20 + (player.atk - 14);
-      if (player.gold >= cost) { player.gold -= cost; player.atk += 4; player.maxHp += 10; player.hp = Math.min(player.maxHp, player.hp + 10); saveGame(); playSound('levelup'); toast(`攻击 +4 · 生命上限 +10`); }
-      else playSound('error');
+      const cost = Math.round(20 * Math.pow(1.35, player.smithN || 0));
+      if (player.gold >= cost) { player.gold -= cost; player.atk += 4; player.maxHp += 10; player.hp = Math.min(player.maxHp, player.hp + 10); player.smithN = (player.smithN || 0) + 1; saveGame(); playSound('levelup'); toast(`攻击 +4 · 生命上限 +10`); openMenu = null; }
+      else { playSound('error'); toast('金币不足'); }
+    } else if (mx < px || mx > px + panelW || my < py || my > py + panelH) {
+      openMenu = null; return;   // 点面板外关闭
     }
   } else if (openMenu === 'house') {
-    const panelW = 460, itemH = 52, panelH = 90 + 2 * itemH;
+    const panelW = 460, itemH = 52, panelH = 90 + 2 * itemH + 28;
     const px = W / 2 - panelW / 2, py = H / 2 - panelH / 2;
     for (let i = 0; i < 2; i++) {
       const iy = py + 80 + i * itemH;
       if (mx >= px + 12 && mx <= px + panelW - 12 && my >= iy && my <= iy + itemH - 8) {
-        if (i === 0) { interactHouse(); }
-        else if (i === 1) { if (player.food >= 3) { player.food -= 3; player.meals++; saveGame(); playSound('pickup'); toast('做出一道料理 +1'); } else playSound('error'); }
+        if (i === 0) { interactHouse(); openMenu = null; }
+        else if (i === 1) { if (player.food >= 3) { player.food -= 3; player.meals++; saveGame(); playSound('pickup'); toast('做出一道料理 +1'); openMenu = null; } else { playSound('error'); toast('食物不足（需 3）'); } }
         return;
       }
     }
+    // 点击面板外关闭菜单
+    if (mx < px || mx > px + panelW || my < py || my > py + panelH) { openMenu = null; playSound('click'); return; }
   } else if (openMenu === 'crop') {
-    const panelW = 500, panelH = 200;
+    const panelW = 500, panelH = 228;
     const px = W / 2 - panelW / 2, py = H / 2 - panelH / 2;
     const cols = 3, cellW = 150, cellH = 70;
     for (let i = 0; i < 6; i++) {
@@ -2093,13 +2903,14 @@ function handleMenuClick(mx, my, button) {
         return;
       }
     }
+    if (mx < px || mx > px + panelW || my < py || my > py + panelH) { openMenu = null; playSound('click'); return; }
   }
 }
 
 // 住宅交互（睡觉，独立函数供鼠标点击调用）
 function interactHouse() {
   if (lastSleptDay === gameDay) { playSound('error'); toast('今天已经睡过了'); return; }
-  if (gameTime < 18 * 60) { playSound('error'); toast('还没到晚上（18:00后），白天去种田或下矿吧'); return; }
+  if (gameTime < 16 * 60) { playSound('error'); toast('还没到傍晚（16:00后），先去种田或下矿吧'); return; }
   lastSleptDay = gameDay;
   const r = sleep();
   saveGame();
@@ -2114,11 +2925,14 @@ function attackToward(mx, my) {
   const dx = mx - cx, dy = my - cy;
   const d = Math.hypot(dx, dy);
   if (d > 0) { player.fx = dx / d; player.fy = dy / d; }
-  if (player.attackCd > 0) return;
-  player.attackCd = 20;
+  if (player.attackCd > 0) {
+    // 冷却中：排队下一次攻击（最多缓冲 3 次，连点不丢）
+    if (attackBuffer < 3) attackBuffer++;
+    return;
+  }
+  player.attackCd = 12;   // 攻击间隔缩短到 12 帧（约 200ms），连点更跟手
   player.attackT = 10;
-  if (player.energy <= 0) { playSound('error'); return; }
-  player.energy = Math.max(0, player.energy - 1);
+  // 攻击不耗体力，也不受体力限制（体力只用于农活）
   const ax = cx + player.fx * (player.size / 2 + 24);
   const ay = cy + player.fy * (player.size / 2 + 24);
   const hit = { x: ax - 26, y: ay - 26, size: 52 };
@@ -2131,12 +2945,23 @@ function attackToward(mx, my) {
       floatText(e.x + e.size / 2, e.y, '-' + (player.atk + player.equips.atk), '#ff6b6b');
       const kx = e.x + e.size / 2 - cx, ky = e.y + e.size / 2 - cy;
       const kl = Math.hypot(kx, ky) || 1;
-      const bx = kx / kl * 24, by = ky / kl * 24;
+      const bx = kx / kl * 12, by = ky / kl * 12;
       if (canStand(e.x + bx, e.y, e.size)) e.x += bx;
       if (canStand(e.x, e.y + by, e.size)) e.y += by;
     }
   }
-  if (hitAny) { playSound('attack'); hitStop = 4; }
+  // 无论命中与否都有挥刀音效（避免"点了没反应"）
+  playSound('attack');
+  if (hitAny) hitStop = 4;
+}
+
+// 底部提示条按场景切换
+function updateHintText() {
+  const el = document.getElementById('hint');
+  if (!el) return;
+  el.textContent = scene === 'dungeon'
+    ? '点击地面移动 · 点击怪物攻击 · 右键朝鼠标攻击 · 右上角返回小镇'
+    : '点击：地面走路 · 建筑开菜单 · 农田锄地/播种/浇水 · 采集物 · 池塘钓鱼 · NPC 对话 · 矿洞入口';
 }
 
 // ============ 启动 ============
